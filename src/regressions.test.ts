@@ -104,16 +104,18 @@ describe("review enforcement regressions", () => {
     expect(f.records[0]).toMatchObject({ decision: "DENY", disposition: "protocol_error" });
   });
 
-  it("records human approval separately from server timeout allowance", async () => {
+  it("releases a human approval but blocks legacy timeout allowance", async () => {
     const f = fixture();
     f.client.evaluate.mockResolvedValue({ kind: "hold", envelope } as any);
     for (const status of ["approved", "expired"]) {
       f.client.getCheckpoint.mockResolvedValue({ id: "cp-1", status, effective_decision: "ALLOW", decision_id: "d-hold", rule_id: "r-hold" } as any);
-      expect(await f.tool(event, ctx)).toBeUndefined();
+      const result = await f.tool(event, ctx);
+      if (status === "approved") expect(result).toBeUndefined();
+      else expect(result).toMatchObject({ block: true });
     }
     expect(f.records).toMatchObject([
       { decision: "ALLOW", disposition: "hold_approved", checkpointId: "cp-1", decisionId: "d-hold" },
-      { decision: "ALLOW", disposition: "hold_expired", checkpointId: "cp-1", decisionId: "d-hold" },
+      { decision: "DENY", disposition: "hold_expired", checkpointId: "cp-1", decisionId: "d-hold" },
     ]);
   });
 
@@ -238,7 +240,7 @@ describe("HOLD finalization regressions", () => {
   it.each(["approved", "expired"] as const)("retains server %s provenance", async (status) => {
     const f = fixture();
     f.client.getCheckpoint.mockResolvedValue({ id: "cp-1", status, effective_decision: "ALLOW", decision_id: "d-hold", rule_id: "r-hold", resolved_by: "u1", resolved_by_email: "reviewer@example.test" } as any);
-    expect(await waitForCheckpoint(f.client as any, envelope)).toMatchObject({ decision: "ALLOW", status, disposition: `hold_${status}`, decisionId: "d-hold", ruleId: "r-hold", resolvedBy: "u1", resolvedByEmail: "reviewer@example.test" });
+    expect(await waitForCheckpoint(f.client as any, envelope)).toMatchObject({ decision: status === "approved" ? "ALLOW" : "DENY", status, disposition: `hold_${status}`, decisionId: "d-hold", ruleId: "r-hold", resolvedBy: "u1", resolvedByEmail: "reviewer@example.test" });
     expect(f.client.cancel).not.toHaveBeenCalled();
   });
 });

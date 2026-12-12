@@ -3,18 +3,17 @@
 Kastra AI governance for [OpenClaw](https://github.com/openclaw/openclaw): a
 `before_tool_call` hook evaluates every tool call against your Kastra tenant
 policies via `POST /v1/hooks/evaluate` — **allow**, **block** (DENY), or **hold for
-human approval**. A HOLD opens an Approve/Deny popover in the Kastra Edge desktop
-app; the hook waits for your decision. This governs OpenClaw the same way Kastra
-governs Claude Code and Codex.
+human approval**. Edge can notify you about a Hold. Review it in the Kastra
+dashboard while the hook waits. The optional `kastra-setup` skill uses a separate
+OAuth connection to prepare policies and configure protected Gateway servers.
 
 Version 0.3.0 uses the dedicated agent-hook route and requires its surface confirmation on decisions. Older plugin versions use `/v1/evaluate` and remain in Direct evaluate scope; upgrade the OpenClaw plugin separately from Kastra Edge. Deploy the matching backend before upgrading the plugin.
 
 The default route remains deterministic evaluation. The optional semantic mode
 below uses registered, device-bound tool argument checks instead.
 
-Example: a HOLD rule on `tool=exec`, command `^gog gmail send`, with timeout
-DENY requires approval before sending. A rule with timeout ALLOW may also release
-the call after the server confirms expiry; that outcome is recorded separately.
+For example, a Hold on sending email blocks delivery until a person approves it.
+Version 0.4.0 blocks expired Holds even if a legacy checkpoint reports ALLOW.
 
 ## Install
 
@@ -41,7 +40,41 @@ in `~/.openclaw/openclaw.json`:
 }
 ```
 
-## Connect to Kastra
+## Optional: configure hosted Kastra from private chat
+
+The enforcement hook works without Account MCP. The bundled skill uses OpenClaw's
+[per-requester OAuth](https://docs.openclaw.ai/cli/mcp/transports), available in
+the 2026.9.2 host. On older hosts without this feature, keep enforcement only.
+The operator must set `gateway.publicOrigin` to the OpenClaw Gateway's reachable
+HTTPS origin for the `/oauth/mcp/callback` redirect.
+
+1. Ask in private chat: “Set up my Kastra account connection.” The skill can
+   install the profile with the operator's permission. To install manually,
+   check `openclaw mcp list` first. If `kastra-account` is unused, run this from
+   the installed plugin directory (`mcp set` replaces an existing entry):
+
+   ```sh
+   openclaw mcp set kastra-account "$(cat skills/kastra-setup/server.json)"
+   ```
+
+2. Ask OpenClaw to connect `kastra-account` in a private session. Open the
+   personal sign-in link yourself. Never share it or use the shared operator
+   `mcp login` flow. OpenClaw owns the OAuth session. The profile restricts the
+   tool catalog to setup, separate from the hook's device login.
+3. As a workspace admin or owner, select the environment and check **Allow
+   policy drafts**, **Allow Gateway setup**, or both to propose tool access.
+   Existing grants need fresh consent. Continue in a new message after sign-in.
+4. Try “In staging, connect our protected MCP server and test a Hold for
+   ticket creation.” Complete provider sign-in in Kastra. Discovery lists tools
+   without granting access. Synthetic tests do not execute provider tools.
+   Ask to submit a passing draft, then follow the review link to inspect the
+   changes, risk indicators and results. Only a human can publish or approve a
+   Hold in the dashboard.
+
+To remove this operator-installed entry, run `openclaw mcp unset kastra-account`.
+Uninstalling the hook alone does not remove an OpenClaw-managed MCP entry.
+
+## Connect the enforcement hook to Kastra
 
 - **Same machine as kastra-edge:** nothing to do — the plugin reads
   `~/.kastra/config.toml` (run `kastra-edge login` once).
@@ -161,9 +194,9 @@ the stricter failure and size rules above.
 | Malformed or contradictory decision envelope | Block even in open mode |
 | Unexpected HTTP status or a body Kastra did not write | Follow `failMode`; record `evaluate_error` |
 | Human-approved HOLD | Allow with `hold_approved` |
-| Server-confirmed expired HOLD | Apply the server's effective decision with `hold_expired` |
+| Server-confirmed expired HOLD | Block with `hold_expired`, even for a legacy timeout allowance |
 | Pending HOLD when the host budget ends the wait, on cancellation, or on wait failure | Block and attempt bounded backend cancellation; never infer timeout ALLOW locally |
-| Pending HOLD once the review itself has expired | One final checkpoint read, then the rule's timeout decision |
+| Pending HOLD once the review itself has expired | Read once more for a recorded approval. Block if still pending or unreadable. |
 | Non-JSON or lossy input | Block even in open mode |
 | Oversized input | Clip to 256 KiB, set `x-kastra-attr-tool-input-truncated`, and evaluate |
 | Outcome journal cannot be durably written | Block even in open mode |
@@ -256,6 +289,7 @@ matrix, input, wire-validation, cancellation, configuration, IPC, and durable
 journal tests. `npm run test:integration` builds and packs the plugin, installs
 the tarball into a fresh temporary directory, and exercises:
 
+- The packed setup skill and native MCP profile registration on supported hosts, without signing in.
 - The actual OpenClaw loader, tool wrapper, and outbound-message hook runner.
 - A local fake Kastra HTTP API with synthetic backend-compatible lowercase HOLD
   values, empty optional IDs, HTTP failures, and contradictory responses.
@@ -293,7 +327,7 @@ UI, or provider-side execution.
 
 ## Version & Release
 
-**v0.3.1** is the source version. See [CHANGELOG.md](./CHANGELOG.md) for migration
+**v0.4.0** is the source version. See [CHANGELOG.md](./CHANGELOG.md) for migration
 notes and [npm](https://www.npmjs.com/package/@kastra_labs/openclaw) for the
 published version. Source changes do not update existing installations.
 The Verified release artifact workflow builds, tests, inspects the packed
@@ -303,7 +337,7 @@ the uploaded, verified tarball is a separate maintainer action.
 
 `.npmrc` disables lifecycle scripts, including `prepack` and `prepublishOnly`.
 Always explicitly build and test before packing; do not depend on those hooks.
-See [Kastra documentation](https://kastra.ai/docs) for platform guides.
+See [Kastra documentation](https://docs.kastra.ai/edge/openclaw) for platform guides.
 
 ## Configuration and public interfaces
 

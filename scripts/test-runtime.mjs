@@ -99,7 +99,7 @@ const cases = [
   ]),
   ...[
     ["approved", "ALLOW", "DENY", true], ["denied", "DENY", "DENY", false],
-    ["expired", "ALLOW", "ALLOW", true], ["expired", "DENY", "DENY", false],
+    ["expired", "ALLOW", "ALLOW", false], ["expired", "DENY", "DENY", false],
     ["cancelled", "DENY", "ALLOW", false], ["abandoned", "DENY", "ALLOW", false],
   ].map(([status, effectiveDecision, onTimeout, allow]) => ({ name: `hold ${status} ${effectiveDecision}`, hold: true, status, effectiveDecision, onTimeout, allow, disposition: `hold_${status}` })),
   { name: "pending timeout allow", hold: true, onTimeout: "ALLOW", holdMs: 35, disposition: "hold_deadline" },

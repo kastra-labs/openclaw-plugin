@@ -1,6 +1,6 @@
 {
   "name": "@kastra_labs/openclaw",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "type": "module",
   "description": "Kastra AI governance for OpenClaw — policy-enforced tool calls with human-in-the-loop holds",
   "license": "MIT",
@@ -17,6 +17,7 @@
   },
   "files": [
     "dist/",
+    "skills/",
     "openclaw.plugin.json",
     "README.md",
     "CHANGELOG.md"

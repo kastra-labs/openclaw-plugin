@@ -70,10 +70,10 @@ describe("waitForCheckpoint", () => {
     expect(await waitForCheckpoint(f.client, ENV, f.clock)).toMatchObject({ decision, disposition: `hold_${status}`, resolvedBy: "reviewer" });
     expect(f.client.cancel).not.toHaveBeenCalled();
   });
-  it.each([["ALLOW", "ALLOW"], ["DENY", "DENY"]] as const)("applies on_timeout=%s locally once the review itself has expired", async (on_timeout, decision) => {
+  it.each(["ALLOW", "DENY"] as const)("denies a pending review after expiry even with on_timeout=%s", async on_timeout => {
     const f = fixture();
     const env = { ...ENV, on_timeout, server_now: new Date(0).toISOString(), expires_at: new Date(5000).toISOString() };
-    expect(await waitForCheckpoint(f.client, env, { ...f.clock, maxWaitMs: 20000 })).toMatchObject({ decision, disposition: "hold_deadline" });
+    expect(await waitForCheckpoint(f.client, env, { ...f.clock, maxWaitMs: 20000 })).toMatchObject({ decision: "DENY", disposition: "hold_deadline" });
     expect(f.client.cancel).toHaveBeenCalledTimes(1);
     expect(f.clock.now()).toBeLessThanOrEqual(20000);
   });
@@ -82,10 +82,11 @@ describe("waitForCheckpoint", () => {
     const env = { ...ENV, on_timeout: "ALLOW" as const, server_now: new Date(0).toISOString(), expires_at: new Date(600000).toISOString() };
     expect(await waitForCheckpoint(f.client, env, { ...f.clock, maxWaitMs: 10000 })).toMatchObject({ decision: "DENY", disposition: "hold_deadline" });
   });
-  it("reads once and applies on_timeout when the envelope is already expired by the server clock", async () => {
+  it.each(["pending", "unreadable"])("denies an already expired envelope when the final read is %s", async state => {
     const f = fixture();
+    if (state === "unreadable") f.client.getCheckpoint.mockRejectedValue(new Error("Offline"));
     const env = { ...ENV, expires_at: new Date(1000).toISOString(), server_now: new Date(9000).toISOString(), on_timeout: "ALLOW" as const };
-    expect(await waitForCheckpoint(f.client, env, f.clock)).toMatchObject({ decision: "ALLOW", disposition: "hold_deadline" });
+    expect(await waitForCheckpoint(f.client, env, f.clock)).toMatchObject({ decision: "DENY", disposition: "hold_deadline" });
     expect(f.client.getCheckpoint).toHaveBeenCalledTimes(1);
     expect(f.client.heartbeat).not.toHaveBeenCalled();
   });

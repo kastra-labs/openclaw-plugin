@@ -96,7 +96,7 @@ try {
     ["allow", true, "policy_allow"], ["deny", false, "policy_deny"], ["unavailable", false, "evaluate_error"],
     ["allow-no-audit", true, "policy_allow"],
     ["malformed", false, "protocol_error"], ["hold-approved", true, "hold_approved"], ["hold-denied", false, "hold_denied"],
-    ["hold-expired", true, "hold_expired"], ["hold-pending", false, "hold_deadline"],
+    ["hold-expired", false, "hold_expired"], ["hold-pending", false, "hold_deadline"],
   ];
   for (const [name, allow, disposition] of cases) {
     scenario = name; const before = evaluated; const beforeSemantic = semanticFixture.calls.length;

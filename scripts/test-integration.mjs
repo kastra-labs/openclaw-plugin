@@ -32,9 +32,24 @@ try {
   };
   mkdirSync(env.HOME);
   mkdirSync(env.OPENCLAW_STATE_DIR);
+  const skill = join(plugin, "skills/kastra-setup");
+  const manifest = JSON.parse(readFileSync(join(plugin, "openclaw.plugin.json")));
+  assert.ok(manifest.skills.includes("./skills"));
+  const profile = JSON.parse(readFileSync(join(skill, "server.json")));
+  const instructions = readFileSync(join(skill, "SKILL.md"), "utf8");
+  assert.deepEqual(profile.oauth, { identity: "per-requester", scope: "kastra.account.read" });
+  assert.equal(profile.auth, "oauth");
+  assert.equal(profile.url, "https://api.kastra.ai/mcp/account");
+  assert.equal(profile.transport, "streamable-http");
+  assert.equal(new Set(profile.toolFilter.include).size, 12);
+  for (const tool of profile.toolFilter.include) assert.ok(instructions.includes(`\`${tool}\``), tool);
   const runs = [["test-journal.mjs"], ["test-runtime.mjs"], ["test-gateway.mjs"], ["test-gateway.mjs"]];
   // The oldest CI host predates semantic support. Every new candidate must exercise it.
   if (JSON.parse(readFileSync(join(host, "package.json"))).version !== "2026.6.6") {
+    // Use the host registry: the requester OAuth callback looks up mcp.servers.
+    run([process.execPath, join(host, "openclaw.mjs"), "mcp", "set", "kastra-account", JSON.stringify(profile)], root, env);
+    const saved = JSON.parse(readFileSync(env.OPENCLAW_CONFIG_PATH));
+    assert.deepEqual(saved.mcp.servers["kastra-account"], profile);
     for (const mode of ["semantic", "semantic-rewrite", "semantic-throw", "semantic-timeout"]) runs.push(["test-gateway.mjs", mode]);
   }
   for (const [index, [script, mode]] of runs.entries()) {
