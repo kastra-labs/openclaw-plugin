@@ -9,6 +9,8 @@ Use only the requester's `kastra-account` connection in a private conversation. 
 
 ## Connect once
 
+With `failMode: "closed"`, confirm the operator has completed enforcement device login before installing from chat. An unconfigured hook blocks the install command. Ask the operator to run `kastra-edge login` on the host or configure the remote hook outside chat first.
+
 If the server is missing, have the OpenClaw operator set `gateway.publicOrigin` to the reachable HTTPS origin and check that `kastra-account` is unused. With explicit operator permission on a host supporting per-requester OAuth, install the bundled profile using the native CLI:
 
 ```sh
@@ -28,7 +30,10 @@ Never overwrite an existing entry, use a shared login or reuse the enforcement d
 If `get_policy_setup` returns `can_submit: false`, share `next_step` and `dashboard_url` and stop. Wait for the user to resolve the saved revision before fetching a new base. For Gateway rule tests against existing access, use both permissions and the current `catalog_version` but omit `gateway_access`.
 
 1. Read `get_policy_setup` for the selected environment. Preserve its exact `base`, unrelated rules and restrictions. Upsert complete deterministic rules with stable IDs. Use Policy Builder for content scans, semantic checks or metering.
-2. For grants, use both permissions, one server per proposal, the current `catalog_version`, exact server, tool and contract identifiers, and complete team and membership lists. Preserve argument conditions. Confirm read/write classification rather than guessing from a name. Omit membership generations.
+2. For Gateway tests, get `server_id` from `list_gateway_servers`, then call `list_gateway_tools` for that server to obtain `tool_id`, `contract_hash` and `catalog_version`. Use both permissions and one server per proposal.
+   - If `auth_kind` is `none` or `execution_mode` is `public`, only reviewed read-only tools can run. For a write, ask for an authenticated connection instead.
+   - A new tool without a grant cannot be tested with a Hold alone. Confirm the intended access first. For a requested caller-only grant, include `gateway_access` with those IDs and hash, confirmed read/write `side_effect`, empty `team_ids` and only the caller's `membership_id` from `get_policy_setup` in `membership_ids`. Test that membership and the Hold together. Match the Hold with `surfaces: [mcp_gateway]` and `hosted_tool_match` using the server ID and original tool name.
+   - When replacing grants, supply complete team and membership lists and preserve argument conditions. Omit membership generations.
 3. Use `test_policy_proposal` with synthetic requests and expected allow, hold or deny results. Test every changed tool using `tool_id`, `membership_id` and fictional `arguments`. Describe any lost protections or broader access. On conflicts reread, reconcile and retest.
 4. Only when the user wants review, send the same passing inputs to `submit_policy_proposal`. Retry uncertain submissions with identical inputs. A `simulation_only` result queues nothing. For `pending`, share `publication_id` and `review_url` unchanged so a person can review the diff, risks and tests in Kastra.
 5. Check `get_policy_publication` with the original environment and ID on this connection. Use `withdraw_policy_proposal` only for an explicit request to withdraw that pending proposal. Report the returned status, never assume publication.

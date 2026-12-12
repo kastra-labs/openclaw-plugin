@@ -40,6 +40,27 @@ in `~/.openclaw/openclaw.json`:
 }
 ```
 
+## Connect the enforcement hook to Kastra
+
+Complete device login **before** asking OpenClaw to install the chat profile.
+With `failMode: "closed"` as shown above, an unconfigured hook blocks tool
+calls, including the command that installs the profile. Account MCP OAuth
+does not sign in the enforcement hook.
+
+- **Same machine as kastra-edge:** run `kastra-edge login` as the user running
+  OpenClaw. The plugin reads `~/.kastra/config.toml`.
+- **Remote gateway / VPS:** after device login, merge the following into
+  `plugins.entries.kastra.config` on the gateway, keeping `failMode` set to
+  `closed`. Never send the device handle in chat.
+
+```json
+{
+  "apiBaseUrl": "https://api.kastra.ai",
+  "deviceToken": "<device handle from kastra-edge login>",
+  "environment": "dev"
+}
+```
+
 ## Optional: configure hosted Kastra from private chat
 
 The enforcement hook works without Account MCP. The bundled skill uses OpenClaw's
@@ -64,29 +85,20 @@ HTTPS origin for the `/oauth/mcp/callback` redirect.
 3. As a workspace admin or owner, select the environment and check **Allow
    policy drafts**, **Allow Gateway setup**, or both to propose tool access.
    Existing grants need fresh consent. Continue in a new message after sign-in.
-4. Try “In staging, connect our protected MCP server and test a Hold for
-   ticket creation.” Complete provider sign-in in Kastra. Discovery lists tools
-   without granting access. Synthetic tests do not execute provider tools.
-   Ask to submit a passing draft, then follow the review link to inspect the
+4. With both permissions, try “In staging, connect our new ticket server.
+   Propose write access for me alone to `create_ticket` with a Hold for human
+   approval. Test both together with a fictional ticket.” Complete provider
+   sign-in in Kastra. Discovery grants no access. The assistant gets `server_id`
+   from `list_gateway_servers`, then `tool_id`, `contract_hash` and
+   `catalog_version` from `list_gateway_tools` for that server. It uses your
+   `membership_id` from `get_policy_setup` in the proposed grant and test.
+   Synthetic tests do not execute provider tools.
+5. Ask to submit a passing draft, then follow the review link to inspect the
    changes, risk indicators and results. Only a human can publish or approve a
    Hold in the dashboard.
 
 To remove this operator-installed entry, run `openclaw mcp unset kastra-account`.
 Uninstalling the hook alone does not remove an OpenClaw-managed MCP entry.
-
-## Connect the enforcement hook to Kastra
-
-- **Same machine as kastra-edge:** nothing to do — the plugin reads
-  `~/.kastra/config.toml` (run `kastra-edge login` once).
-- **Remote gateway / VPS:** set `plugins.entries.kastra.config`:
-
-```json
-{
-  "apiBaseUrl": "https://api.kastra.ai",
-  "deviceToken": "<device handle from kastra-edge login>",
-  "environment": "dev"
-}
-```
 
 ## Config reference
 

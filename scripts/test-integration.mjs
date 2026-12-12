@@ -43,6 +43,12 @@ try {
   assert.equal(profile.transport, "streamable-http");
   assert.equal(new Set(profile.toolFilter.include).size, 12);
   for (const tool of profile.toolFilter.include) assert.ok(instructions.includes(`\`${tool}\``), tool);
+  const readme = readFileSync(join(plugin, "README.md"), "utf8");
+  for (const guide of [readme, instructions]) {
+    assert.match(guide, /kastra-edge login[\s\S]*openclaw mcp set kastra-account/, "device login before chat installation");
+    assert.match(guide, /`list_gateway_servers`[\s\S]*`list_gateway_tools`/);
+  }
+  assert.match(readme, /“In staging,[^”]*write access for me[^”]*Hold[^”]*”/);
   const runs = [["test-journal.mjs"], ["test-runtime.mjs"], ["test-gateway.mjs"], ["test-gateway.mjs"]];
   // The oldest CI host predates semantic support. Every new candidate must exercise it.
   if (JSON.parse(readFileSync(join(host, "package.json"))).version !== "2026.6.6") {
