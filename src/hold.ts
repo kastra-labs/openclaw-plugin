@@ -31,7 +31,7 @@ function permanentFailure(error: unknown): boolean {
 }
 
 function terminalResult(state: CheckpointState): HoldResult {
-  const allow = (state.status === "approved" || state.status === "expired") && state.effective_decision === "ALLOW";
+  const allow = state.status === "approved" && state.effective_decision === "ALLOW";
   return {
     decision: allow ? "ALLOW" : "DENY", disposition: `hold_${state.status}` as Disposition, status: state.status,
     decisionId: state.decision_id, ruleId: state.rule_id, resolvedBy: state.resolved_by, resolvedByEmail: state.resolved_by_email,
@@ -57,10 +57,6 @@ export async function waitForCheckpoint(
   const timer = expiredOnArrival ? undefined : setTimeout(() => controller.abort(), duration);
   const signal = opts.signal ? AbortSignal.any([opts.signal, controller.signal]) : controller.signal;
   const deadline = now() + duration;
-  // When maxWaitMs clamps the wait below the checkpoint's own TTL, our deadline
-  // is the host's hook budget and the review is still live. Without server_now
-  // there is no proof of expiry at all, so treat it as never reached.
-  const serverExpiresAt = now() + (Number.isFinite(serverTTL) ? serverTTL : Infinity);
   let lastHeartbeat = -Infinity;
   let terminal = false;
   let heartbeatFailures = 0;
@@ -70,25 +66,17 @@ export async function waitForCheckpoint(
     result = { ...value, ...(heartbeatFailures ? { heartbeatFailures, heartbeatStatus } : {}) };
     return result;
   };
-  // The deadline path: one last read on its own budget, because the backend
-  // sweeper should have transitioned the row by now and a human approval that
-  // landed during the wait must not be thrown away. Only when that read finds
-  // no terminal state does the rule's on_timeout apply locally — the same
-  // endgame the Claude Code and Codex clients run, so one rule means one thing
-  // on every surface.
+  // An approval may have landed during the last poll. A legacy timeout
+  // allowance is never evidence of a dashboard approval.
   const finalize = async (): Promise<HoldResult> => {
     const last = new AbortController();
     const lastTimer = setTimeout(() => last.abort(), endgameMs);
     try {
       const state = await abortable(client.getCheckpoint(env.checkpoint_id, last.signal), last.signal);
       if (state.status !== "pending") { terminal = true; return terminalResult(state); }
-    } catch { /* Unreadable at the deadline: fall back to the rule's on_timeout. */ }
+    } catch { /* No confirmed approval. */ }
     finally { clearTimeout(lastTimer); last.abort(); }
-    // on_timeout describes what happens when the REVIEW times out, never when
-    // our own budget runs out first: a wait cut short by the host budget must
-    // not fail open on a review a human is still able to answer.
-    const reviewTimedOut = now() >= serverExpiresAt;
-    return { decision: reviewTimedOut && env.on_timeout === "ALLOW" ? "ALLOW" : "DENY", disposition: "hold_deadline" };
+    return { decision: "DENY", disposition: "hold_deadline" };
   };
   try {
     // The envelope is already expired by the server's clock: no wait to run.

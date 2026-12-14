@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0
+
+- Add an optional `kastra-setup` skill and per-requester Account MCP profile for hosted policy proposals and protected Gateway setup. Installation does not grant account access.
+- Require an approved checkpoint and an ALLOW decision to release a Hold. Expired and unresolved Holds block, including legacy timeout allowances. Review Holds and publish policies in the dashboard.
+
 ## 0.3.1
 
 - Support semantic tool checks on OpenClaw 2026.11.6 and report the installed host version when registering. The backend must accept that version. Future stable hosts can use the same plugin once their contract is qualified by the connected backend.

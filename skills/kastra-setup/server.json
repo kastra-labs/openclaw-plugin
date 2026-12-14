@@ -1,0 +1,15 @@
+{
+  "url": "https://api.kastra.ai/mcp/account",
+  "transport": "streamable-http",
+  "auth": "oauth",
+  "oauth": { "identity": "per-requester", "scope": "kastra.account.read" },
+  "toolFilter": {
+    "include": [
+      "get_policy_setup", "test_policy_proposal", "submit_policy_proposal",
+      "get_policy_publication", "withdraw_policy_proposal",
+      "list_gateway_servers", "get_gateway_server", "register_gateway_server",
+      "get_gateway_oauth_handoff", "discover_gateway_tools", "list_gateway_tools",
+      "get_gateway_readiness"
+    ]
+  }
+}
