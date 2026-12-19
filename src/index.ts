@@ -3,6 +3,7 @@ import { getGlobalHookRunner } from "openclaw/plugin-sdk/plugin-runtime";
 import { createBeforeToolCallHandler, createMessageSendingHandler } from "./handler.js";
 import { DEFAULT_HOOK_TIMEOUT_MS, effectiveHookTimeout } from "./config.js";
 import { createOutcomeRecorder } from "./outcomes.js";
+import { registerObservations } from "./observations.js";
 import { join } from "node:path";
 
 export default definePluginEntry({
@@ -39,5 +40,7 @@ export default definePluginEntry({
       }),
       { priority: 100, timeoutMs: DEFAULT_HOOK_TIMEOUT_MS },
     );
+
+    try { registerObservations(api); } catch { /* Optional SDK surfaces must not disable the gates. */ }
   },
 });

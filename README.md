@@ -110,6 +110,7 @@ Uninstalling the hook alone does not remove an OpenClaw-managed MCP entry.
 | `jurisdiction` | `us-east` (or TOML `default_jurisdiction`) | policy jurisdiction |
 | `failMode` | `open` | `closed` blocks tools and enabled message governance when unconfigured or evaluation is unavailable |
 | `governMessages` | `false` | also evaluate outbound chat replies (latency cost) |
+| `observeActivity` | `false` | opt in to activity metadata and, only with separate build qualification and per-reply authorization, final assistant text; **none qualified in this release** |
 | `semanticChecks` | `false` | opt in to registered semantic tool argument checks; requires the host/configuration contract below |
 | `holdMaxWaitMs` | `540000` | max in-hook wait for approval (clamped ≤ 540 s) |
 
@@ -176,6 +177,211 @@ executed. Semantic tool arguments do **not** cover tool results, final agent
 answers, `message_sending`, provider-executed tools, or a disabled/unloaded
 plugin. The native host and tool implementations remain trusted. Use a governed
 MCP result path when result delivery also requires a semantic check.
+
+## Activity evidence
+
+The standard `before_tool_call` evaluation carries the host's optional `runId`
+and `toolCallId` as `x-kastra-attr-turn-id` and `x-kastra-attr-tool-use-id`.
+The local outcome uses the same IDs. The event and context must agree when
+both supply a value. Malformed or conflicting identifiers are omitted, not
+clipped or recovered from arguments, text, timestamps or a session key. A
+policy decision is not proof of tool execution or a completed turn. Semantic
+checks do not send a second standard evaluation for Activity.
+
+`governMessages` remains off by default. Enabling it evaluates each outbound
+payload as `openclaw_message` before sending, not as an observed or delivered
+assistant reply. OpenClaw SDK 2026.9.2's `PluginHookMessageContext` explicitly
+does not guarantee outbound `runId`. Neither a thread nor a session identifies
+the originating turn. An explicit outbound run ID remains local journal
+metadata only.
+
+### Optional device observations (`observation_v1`)
+
+**No production build is qualified.** Setting `observeActivity` alone sends
+nothing. This path is independent of `governMessages`, `semanticChecks`, the
+outcome journal and policy evaluation. It cannot allow, block or alter an action.
+For a future qualified release, all of these conditions must hold:
+
+1. The Gateway loads the plugin in full mode and starts its observation service.
+   `plugins.entries.kastra.config.observeActivity` must be boolean `true`.
+   The installed package version and host-reported plugin version must agree,
+   and that exact plugin/OpenClaw runtime, OS and CPU must qualify the specific signal
+   in `src/observations.ts`. No version ranges or event-provided settings apply.
+2. The Edge TOML file on the Gateway has a `device_handle` and a separate,
+   server-issued top-level `openclaw_observation_binding` (canonical nonzero
+   UUID). The observer uses Edge's `api_base_url` or the standard API default.
+   Conflicting plugin token or API overrides disable observation. It rechecks
+   this login, endpoint and binding before discovery; restart after changes.
+3. For each event the device gets a fresh `200`, `Cache-Control: no-store`
+   grant from `/api/v1/edge/devices/observations` for adapter `openclaw`, build
+   `<plugin-version>+openclaw.<host-version>.<platform>-<arch>` (Node platform and architecture) and that binding. Only a matching
+   capability permits one receipt with the returned revision. Only `204` accepts a receipt.
+   The plugin follows no redirects and caches no grants. It retries identical
+   metadata after network failures, timeouts or HTTP 408, 500, 502, 503 or 504.
+   Each attempt rechecks the binding and requests a fresh grant. A changed
+   binding or revision, revocation, `409` or service stop discards pending work.
+
+Up to 16 workers send metadata. The in-memory backlog holds 256 entries,
+reserving 32 slots for user, session, parent and lifecycle signals. Each entry
+expires after 15 seconds, with up to four 1.5-second attempts separated by
+250, 750 and 2000 ms. Overflow, expiry and exhausted retries each log one
+warning per service lifetime. Nothing survives restart. A recovered prompt
+receipt can authorize a later callback, never replay a missed answer.
+
+OpenClaw's `sessions.reset` can reuse `sessionKey` while rotating `sessionId`.
+The observer derives the session UUID from **both** values on the event, then
+scopes run, call, transcript message and occurrence IDs to that UUID. A late
+event carrying the pre-reset ID stays with the old session. There is no lookup
+of the current session by key.
+
+- `session_start` and `onSessionTranscriptUpdate` require the key and ID.
+  Transcript rows also require a user/assistant role and stable message ID;
+  a missing run ID stays absent unless the Gateway proof below matches.
+  Repeated runless user commits are suppressed by the exact transcript
+  message ID within that incarnation (256 recent IDs per service, not text).
+- `api.runtime.events.onAgentEvent` requires a key, run ID and positive native
+  sequence. Tool `start`/`result` also require a call ID. Lifecycle `start`,
+  `end` and `error` use the per-run sequence; explicitly aborted terminals
+  mean cancellation. An explicit non-aborted `end` with `yielded: true`
+  reports waiting. A continuation with a different run ID cannot complete
+  the waiting run. A finishing event alone does not establish completion.
+  OpenClaw 2026.11.6 can stamp `sessionId` on lifecycle but omit it on tools.
+  A tool can use a previously witnessed binding of that exact `runId` and
+  `sessionKey` to one `sessionId` from lifecycle, `model_call_started`, or
+  the build's run-stamped input/assistant path. A conflict disables enrichment.
+  Otherwise an unstamped event stays isolated by key and run; no backfill.
+  Malformed IDs are rejected rather than treated as absent.
+- A distinct `data.parentRunId` on a session-stamped lifecycle start can match
+  only a parent independently observed in that same session incarnation.
+  SDK 2026.9.2 does not guarantee this field; `subagent_spawned` repeats the
+  child run, not its parent. A cross-session link requires both `sessions`
+  and `parents` grants, a matching `subagent_spawned` notification, an
+  accepted `sessions_spawn` result from the caller's `after_tool_call` and
+  the stamped child run. The caller's session and run are independently
+  scoped to its own incarnation. No arguments or tool text are inspected.
+- Successful `message_sent` has no session ID and no reliable run association.
+  Each channel/account/conversation/transport-message tuple gets its own
+  standalone UUID, independent of any session key or run ID. Retries reuse it.
+  This does not prove receipt by a person.
+
+The metadata body contains only schema, kind, opaque UUIDs and
+applicable lifecycle sequence. Device-keyed HMAC scopes IDs to binding and
+build; no raw native IDs, tool names, arguments, results, text or timestamps
+are included. Missing or conflicting required identities are skipped.
+
+**Final assistant text is separately gated.** Only a build qualified for both
+`messages` and `finalReplies` can use the inline `onSessionTranscriptUpdate`
+payload. It needs `stopReason: "stop"` and explicit `final_answer` phase on
+the message or v1 text block signature. Thinking, commentary, tool calls,
+streaming and delivery are not answer sources. No history or transcript file
+is read. The user metadata receipt must succeed first. Direct replies need
+the same session key, session ID and explicit `runId`. If either row has a native `turnId`,
+both must have the same one.
+
+**Gateway transcript route (`userSource: "gateway"`, build-only).** In the
+2026.11.6 package, `createGatewayChatUserTurnController` (`chat.send`) and
+`prepareAgentRunUserTurn` (`agent`) both persist `buildRunUserTurnIdempotencyKey`
+on the user message. The observer compares the entire `idempotencyKey` to
+`<independently observed runId>:user` in the **same key and incarnation**.
+It never extracts a run from that suffix: other recorders use unrelated
+logical IDs. An exact lifecycle or model-call stamp can arrive before or
+after the user commit; a committed assistant can itself supply the stamp.
+The observer retains only IDs and link state for 256 entries per service.
+An unmatched candidate can expire without a receipt. No answer is held for
+a later user. There is no history lookup, prompt hook or dispatch interception.
+
+This route requires a visible, unambiguous, committed user with explicit
+`provenance.kind: "external_user"`. Normal external `chat.send` supplies it;
+`agent` can omit it. Untagged `agent` input stays unlinked even when its key
+looks right. Steering, hidden/blocked inputs, competing commits and mismatched
+IDs cannot authorize a reply. Missing or conflicting evidence leaves the
+assistant metadata-only. Neither a native `turnId` nor a sender is synthesized.
+After an accepted `sessions_spawn`, a caller may commit a waiting message as
+`final_answer`. The plugin disarms that caller's reply even when parent links
+are disabled. Child output and interim messages stay metadata-only. Internal
+notifications and delegated inputs do not count as user messages.
+
+On 2026.11.6 a later requester can supply the final answer only with sessions,
+messages, parents and lifecycle enabled. The plugin matches the internal
+`subagent_announce` or `subagent_settle` commit to the stamped continuation
+and reconstructs its exact key from the complete child batch, including
+nested continuations. The requester must have the same session incarnation
+as the external input. The plugin keeps the actual `run_id` and names the
+original prompt run separately in `reply_to_run_id`. Both paths share one
+reply allowance. Missing, competing or revoked evidence prevents text capture.
+The SDK no longer exports `isSilentReplyPayloadText` in 2026.11.6; text
+containing `NO_REPLY` or `HEARTBEAT_OK` is conservatively excluded.
+
+OpenClaw 2026.9.2's inline publisher stamps terminal assistant rows with
+`runId`, not user rows. A build qualified with `userSource: "inbound"` uses
+one alternative user source and ignores transcript user rows to avoid counting
+the same message twice. It joins an explicit `message_received` message ID,
+session key and run ID to `llm_input` with that same key and run ID plus a
+session ID. The installed default inbound mapper can omit `runId`. Gateway
+`chat.send` also provides an explicit `MessageSid` and run ID at agent
+`reply_dispatch`; the observer reads only identity and eligibility fields,
+never claims dispatch or accesses the prompt. Repeated callbacks do not add
+rows. Conflicting IDs invalidate the join, including while a receipt is pending.
+Without an exact pair the assistant stays metadata-only. No timestamps,
+history, prompt comparison or lookup of the most recent session are used.
+
+For eligible replies, the device POSTs the assistant metadata with
+`X-Kastra-Reply-Preflight: 1`. Only `200`, `Cache-Control: no-store` and a
+single positive integer `policy_revision` permit a one-shot UTF-8 text receipt
+(up to 256 KiB), **instead of** a metadata receipt. That POST carries the same
+metadata as unpadded base64url in `X-Kastra-Reply-Event` and the policy revision
+in `X-Kastra-Reply-Revision`. Any other preflight, including `204`, permits
+metadata only. The plugin never journals, logs or retries the answer.
+
+`npm test -- src/observations.test.ts` exercises the installed SDK event bus,
+hook fixtures and a loopback HTTP server with test-only qualification. This
+does not qualify real Gateway producers, retries, concurrent turns, multipart
+delivery or backend retention and deduplication.
+
+#### Disposable 2026.11.6 Gateway probe (not a release)
+
+1. Copy this working tree (including untracked source, excluding `.git`,
+   `dist` and `node_modules`) to a temporary directory. There run `npm ci`,
+   `npm run check` and `node -p 'process.platform+"-"+process.arch'`. **Only
+   in the disposable copy**, put the following single row inside the empty
+   `qualifiedBuilds` array in `src/observations.ts`, substituting the actual
+   Node platform/architecture and package version. Run `npm run build` and
+   `npm pack --ignore-scripts`. Never publish or commit this build.
+
+   ```ts
+   { plugin: "0.4.0", host: "2026.11.6", platform: "darwin-arm64",
+     capabilities: ["sessions", "parents", "lifecycle", "tools", "messages"], userSource: "gateway", finalReplies: true }
+   ```
+
+2. Install the tarball in an isolated 2026.11.6 test profile with the same
+   loopback model, harmless tool and mock Kastra API as your probe. Do not
+   load the source tree's pinned development SDK as the Gateway. Enable
+   `plugins.entries.kastra.config.observeActivity: true`, keep governance on,
+   and restart with `KASTRA_CONFIG` pointing to the disposable Edge fixture
+   (test handle, binding and loopback URL only). No `allowConversationAccess`
+   change is needed. The fixture must grant the five capabilities, accept
+   metadata with `204` and return the separate reply grant described above.
+3. From the same isolated profile, with **no production credentials**, send
+   a direct user request. Use a fresh request idempotency key per new turn.
+
+   ```sh
+   openclaw gateway call chat.send --params '{"sessionKey":"agent:main:kastra-probe","message":"Use the test tool once and reply OK.","idempotencyKey":"probe-chat-01"}'
+   openclaw gateway call agent --params '{"sessionKey":"agent:main:kastra-probe","message":"Use the test tool once and reply OK.","inputProvenance":{"kind":"external_user"},"idempotencyKey":"probe-agent-01"}'
+   ```
+
+4. For each proven turn expect one user receipt, matching opaque session/run
+   IDs on lifecycle, call, result and final preflight, paired `call_id`, no
+   invented `turn_id`, and one authorized text POST matching the preflight
+   metadata. Inspect only ID equality, flags and receipt types, never prompts,
+   tool payloads or credentials. Repeat `agent` with a fresh key and no
+   provenance: if the row is untagged, expect no reply preflight. Repeat
+   `chat.send` with preflight returning `204`: expect assistant JSON only.
+5. Repeat with one child and a nested `sessions_yield` chain. Expect one
+   external input, a parent link per spawn and one final requester text POST
+   with a distinct run and the original `reply_to_run_id`. Return `503` once
+   on start and drop the first input acknowledgment. Verify retries preserve
+   occurrence IDs and don't duplicate the input, answer or tool runs.
+   Discard the profile, fixture and tarball afterwards.
 
 ## Known limitation
 

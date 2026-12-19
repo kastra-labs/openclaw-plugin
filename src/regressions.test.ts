@@ -24,6 +24,50 @@ function fixture(extra: Record<string, unknown> = {}, config: Record<string, unk
   return { client, records, deps, tool: createBeforeToolCallHandler(deps as any), message: createMessageSendingHandler(deps as any) };
 }
 
+describe("host activity boundaries", () => {
+  it.each([
+    ["matching", event, ctx, "run-1", "call-1"],
+    ["context only", { toolName: "exec" }, ctx, "run-1", "call-1"],
+    ["event only", event, {}, "run-1", "call-1"],
+    ["run only", { toolName: "exec", runId: "run-1" }, {}, "run-1", undefined],
+    ["call only", { toolName: "exec", toolCallId: "call-1" }, {}, undefined, "call-1"],
+    ["session only", { toolName: "exec" }, { sessionKey: "session-1" }, undefined, undefined],
+    ["conflicting runs", event, { ...ctx, runId: "private-run" }, undefined, undefined],
+    ["conflicting calls", event, { ...ctx, toolCallId: "private-call" }, undefined, undefined],
+    ["conflicting tools", event, { ...ctx, toolName: "private-tool" }, undefined, undefined],
+    ["invalid", { ...event, runId: "private run" }, {}, undefined, undefined],
+    ["oversized", { ...event, toolCallId: "private".repeat(20) }, {}, undefined, undefined],
+    ["wrong type", { ...event, toolCallId: { text: "private" } }, {}, undefined, undefined],
+  ] as const)("records one tool decision: %s", async (_, tool, context, run, call) => {
+    const f = fixture();
+    await f.tool({ ...tool, params: { command: "fixture" } } as typeof event, context);
+    expect(f.client.evaluate).toHaveBeenCalledTimes(1);
+    expect(f.records).toHaveLength(1);
+    const req = (f.client.evaluate.mock.calls as any)[0][0];
+    expect(req.attributes["x-kastra-attr-turn-id"]).toBe(run);
+    expect(req.attributes["x-kastra-attr-tool-use-id"]).toBe(call);
+    expect(f.records[0].runId).toBe(run);
+    expect(f.records[0].toolCallId).toBe(call);
+    expect(JSON.stringify([f.records, req, f.deps.log.mock.calls])).not.toMatch(/private|dh_secret/);
+  });
+
+  it.each([false, true])("governMessages=%s never converts an outbound gate into a reply observation", async governMessages => {
+    const f = fixture({}, { governMessages });
+    const message = { to: "peer", content: "fixture-text", metadata: { runId: "private", reply: "private" } };
+    await f.message(message, ctx);
+    expect(f.client.evaluate).toHaveBeenCalledTimes(governMessages ? 1 : 0);
+    expect(f.records).toHaveLength(governMessages ? 1 : 0);
+    if (!governMessages) return;
+    const req = (f.client.evaluate.mock.calls as any)[0][0];
+    expect(req.attributes["x-kastra-attr-tool"]).toBe("openclaw_message");
+    expect(JSON.parse(req.attributes["x-kastra-attr-tool-input"])).toMatchObject({ content: message.content });
+    delete req.attributes["x-kastra-attr-tool-input"];
+    expect(f.records[0].runId).toBe(ctx.runId);
+    expect(JSON.stringify(req)).not.toContain(ctx.runId);
+    expect(JSON.stringify([f.records, req, f.deps.log.mock.calls])).not.toMatch(/private|fixture-text|call-1|dh_secret/);
+  });
+});
+
 describe("review enforcement regressions", () => {
   it.each(["tool", "message"] as const)("missing token obeys closed mode for %s", async (surface) => {
     const f = fixture({}, { deviceToken: "" });

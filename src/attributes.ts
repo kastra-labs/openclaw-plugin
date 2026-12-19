@@ -53,6 +53,27 @@ export function serializeInput(input: unknown): string {
 export type HookEvent = Pick<ToolEvent, "toolName"> & Partial<Omit<ToolEvent, "toolName">>;
 export type HookCtx = Partial<ToolContext & MessageContext> & { messageProvider?: string };
 
+export function isHostID(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_:.-]{0,127}$/.test(value);
+}
+
+// Only before_tool_call has a supported run/call boundary. Resolve it once
+// for policy and the journal; a disagreement may mean two different calls.
+export function toolIdentifiers(event: HookEvent, ctx?: HookCtx): Pick<HookEvent, "runId" | "toolCallId"> {
+  if (ctx?.toolName !== undefined && ctx.toolName !== event.toolName) return {};
+  const ids: Pick<HookEvent, "runId" | "toolCallId"> = {};
+  for (const key of ["runId", "toolCallId"] as const) {
+    const fromEvent = event[key];
+    const fromContext = ctx?.[key];
+    if (fromEvent != null && fromContext != null && fromEvent !== fromContext) return {};
+    const value = fromContext ?? fromEvent;
+    if (value == null) continue;
+    if (!isHostID(value)) return {};
+    ids[key] = value;
+  }
+  return ids;
+}
+
 // One resolution for both hooks, so a rule keyed on the provider means the same
 // thing whether it matched a tool call or an outbound message.
 export function messageProvider(ctx: HookCtx | undefined): string | undefined {
@@ -67,7 +88,7 @@ export function messageProvider(ctx: HookCtx | undefined): string | undefined {
 
 // Shared attribute names match the hook vocabulary. Tool names and provider-
 // specific input schemas still need matching policy conditions.
-export function buildEvaluateRequest(event: HookEvent, ctx: HookCtx | undefined, cfg: ResolvedConfig): EvaluateRequest {
+export function buildEvaluateRequest(event: HookEvent, ctx: HookCtx | undefined, cfg: ResolvedConfig, ids = toolIdentifiers(event, ctx)): EvaluateRequest {
   const attrs: Record<string, string> = {
     "x-kastra-attr-tool": event.toolName,
     "x-kastra-attr-source-event": "pre_tool",
@@ -79,10 +100,8 @@ export function buildEvaluateRequest(event: HookEvent, ctx: HookCtx | undefined,
   if (ctx?.agentId) attrs["x-kastra-attr-openclaw-agent"] = String(ctx.agentId);
   const provider = messageProvider(ctx);
   if (provider) attrs["x-kastra-attr-openclaw-channel"] = provider;
-  const runId = ctx?.runId ?? event.runId;
-  const toolCallId = ctx?.toolCallId ?? event.toolCallId;
-  if (runId) attrs["x-kastra-attr-turn-id"] = runId;
-  if (toolCallId) attrs["x-kastra-attr-tool-use-id"] = toolCallId;
+  if (ids.runId) attrs["x-kastra-attr-turn-id"] = ids.runId;
+  if (ids.toolCallId) attrs["x-kastra-attr-tool-use-id"] = ids.toolCallId;
   if (event.params !== undefined) {
     // Clip and flag rather than refuse: an oversized payload is still a call
     // policy should get to judge, and the flag is what makes the clipping
