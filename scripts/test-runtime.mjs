@@ -158,11 +158,13 @@ try {
       if (spec.disposition === "policy_allow") assert.equal(records[0].decisionId, spec.noAudit ? undefined : "d-fixture");
       if (spec.heartbeatError) assert.equal(records[0].heartbeatFailures, 1);
       if (spec.cancelError) assert.equal(records[0].cancelFailed, true);
-      if (!message && requests.some(row => row.url.endsWith("/evaluate"))) {
-        const attrs = requests.find(row => row.url.endsWith("/evaluate")).body.attributes;
+      const evaluations = requests.filter(row => row.url.endsWith("/evaluate"));
+      assert.ok(evaluations.length <= 1, `${hook}: duplicate evaluation`);
+      if (evaluations.length) {
+        const attrs = evaluations[0].body.attributes;
         assert.equal(attrs["x-kastra-attr-openclaw-channel"], "slack");
-        assert.equal(attrs["x-kastra-attr-tool-use-id"], "call-fixture");
-        assert.equal(attrs["x-kastra-attr-turn-id"], "run-fixture");
+        assert.equal(attrs["x-kastra-attr-tool-use-id"], message ? undefined : "call-fixture");
+        assert.equal(attrs["x-kastra-attr-turn-id"], message ? undefined : "run-fixture");
         // Oversized input is clipped and flagged, never withheld from policy.
         assert.equal(attrs["x-kastra-attr-tool-input-truncated"], spec.truncated ? "true" : undefined);
       }

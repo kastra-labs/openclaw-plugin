@@ -1,5 +1,5 @@
 import { abortable } from "./abort.js";
-import { buildEvaluateRequest, InvalidInputError, type HookCtx, type HookEvent } from "./attributes.js";
+import { buildEvaluateRequest, InvalidInputError, isHostID, toolIdentifiers, type HookCtx, type HookEvent } from "./attributes.js";
 import { DEFAULT_HOOK_TIMEOUT_MS, resolveConfig, type ResolvedConfig } from "./config.js";
 import { clearHold as defaultClearHold, notifyHold as defaultNotifyHold } from "./daemon-notify.js";
 import { waitForCheckpoint, type HoldWaitOpts } from "./hold.js";
@@ -44,11 +44,15 @@ function createGate(deps: HandlerDeps, hook: Outcome["hook"]) {
     const started = Date.now();
     const hostBudget = deps.hookTimeoutMs?.() ?? DEFAULT_HOOK_TIMEOUT_MS;
     const completionDeadline = started + hostBudget - Math.min(100, hostBudget / 4);
+    // The SDK does not guarantee run identity on outbound delivery hooks.
+    const ids = hook === "before_tool_call" ? toolIdentifiers(event, ctx) : {};
     const base: Pick<Outcome, "hook"> & Partial<Outcome> = {
-      hook, toolName: event.toolName, toolCallId: ctx?.toolCallId ?? event.toolCallId,
-      runId: ctx?.runId ?? event.runId, sessionKey: ctx?.sessionKey,
+      hook, toolName: event.toolName, ...ids, sessionKey: ctx?.sessionKey,
       channelId: ctx?.channelId, accountId: ctx?.accountId, conversationId: ctx?.conversationId,
     };
+    // Preserve an explicit message run in local diagnostics only, not as a
+    // remote turn join or a tool invocation.
+    if (hook === "message_sending" && isHostID(ctx?.runId)) base.runId = ctx.runId;
     const finish = async (outcome: Pick<Outcome, "decision" | "disposition"> & Partial<Outcome>, reason: string, enforcementSignal?: AbortSignal): Promise<BeforeToolCallResult> => {
       const remaining = completionDeadline - Date.now();
       const journal = new AbortController();
@@ -99,7 +103,7 @@ function createGate(deps: HandlerDeps, hook: Outcome["hook"]) {
         });
         return await finish(result, "Kastra did not authorize this tool invocation", signal);
       }
-      const request = buildEvaluateRequest(event, ctx, cfg);
+      const request = buildEvaluateRequest(event, ctx, cfg, ids);
       const client = (deps.makeClient ?? ((c) => new KastraClient(c.apiBaseUrl, c.deviceToken)))(cfg);
       const decision = await abortable(client.evaluate(request, Math.min(3000, budget), signal), signal);
       if (signal.aborted) throw signal.reason;
