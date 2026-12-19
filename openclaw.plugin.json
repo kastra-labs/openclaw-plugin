@@ -15,6 +15,7 @@
       "consoleBaseUrl": { "type": "string" },
       "failMode": { "type": "string", "enum": ["open", "closed"] },
       "governMessages": { "type": "boolean" },
+      "observeActivity": { "type": "boolean" },
       "semanticChecks": { "type": "boolean", "default": false },
       "holdMaxWaitMs": { "type": "number" }
     }
@@ -27,6 +28,7 @@
     "holdMaxWaitMs": { "label": "Max hold wait (ms)", "help": "How long to wait for a server-confirmed outcome. A still-pending hold is denied and cancelled at the local deadline. Clamped to 540000." },
     "failMode": { "label": "When Kastra is unreachable", "help": "open = allow (default), closed = block" },
     "governMessages": { "label": "Also govern outbound chat messages", "help": "Adds a policy check to every channel reply (latency cost). Default off." },
+    "observeActivity": { "label": "Observe activity", "help": "Off by default. Metadata requires a qualified build, an Edge OpenClaw binding and a per-event grant. Final assistant text additionally requires separate build qualification and per-reply authorization. Does not enforce policy." },
     "semanticChecks": { "label": "Semantic tool argument checks", "help": "Opt in to registered before_tool_call enforcement. Requires a host version qualified by the connected Kastra backend, failMode closed, and a 600-second hook budget. Default off; does not govern tool results or final agent messages." }
   }
 }
