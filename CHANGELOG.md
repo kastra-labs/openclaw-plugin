@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1
+
+- Qualify activity observation on OpenClaw 2026.11.6 for `darwin-arm64`: sessions, parent links, lifecycle, tool calls, Gateway user messages and final assistant replies. Observation stays off unless `observeActivity` is enabled and Edge has registered an observation binding for this device; the backend must qualify `0.4.1+openclaw.2026.11.6.darwin-arm64`. Other hosts and platforms are unchanged.
+
 ## 0.4.0
 
 - Add an optional `kastra-setup` skill and per-requester Account MCP profile for hosted policy proposals and protected Gateway setup. Installation does not grant account access.

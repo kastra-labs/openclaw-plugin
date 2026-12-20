@@ -338,18 +338,27 @@ hook fixtures and a loopback HTTP server with test-only qualification. This
 does not qualify real Gateway producers, retries, concurrent turns, multipart
 delivery or backend retention and deduplication.
 
-#### Disposable 2026.11.6 Gateway probe (not a release)
+Version 0.4.1 ships one qualified build: OpenClaw 2026.11.6 on
+`darwin-arm64`, with sessions, parents, lifecycle, tools and messages,
+Gateway user input and final replies. It reports as
+`0.4.1+openclaw.2026.11.6.darwin-arm64`. The connected backend must also
+qualify that label, and the device needs an observation binding from
+`kastra-edge observations enable openclaw`. Every other host version or
+platform stays metadata-free until it is qualified the same way.
+
+#### Disposable Gateway probe for another host or platform (not a release)
 
 1. Copy this working tree (including untracked source, excluding `.git`,
    `dist` and `node_modules`) to a temporary directory. There run `npm ci`,
    `npm run check` and `node -p 'process.platform+"-"+process.arch'`. **Only
-   in the disposable copy**, put the following single row inside the empty
+   in the disposable copy**, add a row like the shipped one to the
    `qualifiedBuilds` array in `src/observations.ts`, substituting the actual
-   Node platform/architecture and package version. Run `npm run build` and
-   `npm pack --ignore-scripts`. Never publish or commit this build.
+   host version, Node platform/architecture and package version. Run
+   `npm run build` and `npm pack --ignore-scripts`. Never publish or commit
+   this build.
 
    ```ts
-   { plugin: "0.4.0", host: "2026.11.6", platform: "darwin-arm64",
+   { plugin: "<package version>", host: "<host version>", platform: "<platform-arch>",
      capabilities: ["sessions", "parents", "lifecycle", "tools", "messages"], userSource: "gateway", finalReplies: true }
    ```
 
@@ -545,7 +554,7 @@ UI, or provider-side execution.
 
 ## Version & Release
 
-**v0.4.0** is the source version. See [CHANGELOG.md](./CHANGELOG.md) for migration
+**v0.4.1** is the source version. See [CHANGELOG.md](./CHANGELOG.md) for migration
 notes and [npm](https://www.npmjs.com/package/@kastra_labs/openclaw) for the
 published version. Source changes do not update existing installations.
 The Verified release artifact workflow builds, tests, inspects the packed

@@ -8,8 +8,12 @@ type Qualification = {
   plugin: string; host: string; platform: string; capabilities: readonly Capability[];
   finalReplies?: true; userSource?: "inbound" | "gateway";
 };
-// SDK fixtures are not real-build qualification. No config or hook can add rows.
-const qualifiedBuilds: readonly Qualification[] = [];
+// Each row is a real build qualified end to end on that host and platform.
+// SDK fixtures are not qualification. No config or hook can add rows.
+const qualifiedBuilds: readonly Qualification[] = [
+  { plugin: "0.4.1", host: "2026.11.6", platform: "darwin-arm64",
+    capabilities: ["sessions", "parents", "lifecycle", "tools", "messages"], userSource: "gateway", finalReplies: true },
+];
 
 function identifier(value: unknown): value is string {
   return typeof value === "string" && /^[!-~]{1,512}$/.test(value);
