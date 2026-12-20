@@ -31,6 +31,7 @@ const answer = { target, runId, messageId: "private-answer-id",
   message: { role: "assistant", phase: "final_answer", stopReason: "stop", content: "private-answer" } };
 let dir: string, base: string, server: ReturnType<typeof createServer>;
 let get: { status?: number; body?: string; cache?: string; stall?: boolean };
+let receiptGrant: typeof get;
 let preflight: typeof get;
 let preflightGate: Promise<void> | undefined;
 let userGate: Promise<void> | undefined;
@@ -45,6 +46,7 @@ beforeEach(async () => {
   vi.stubEnv("KASTRA_EDGE_CONFIG", undefined);
   requests.length = 0;
   get = {};
+  receiptGrant = { body: JSON.stringify({ schema_version: 2, revision: 23, capabilities: ["tool_receipts"] }) };
   preflight = {};
   preflightGate = undefined;
   userGate = undefined;
@@ -59,7 +61,7 @@ beforeEach(async () => {
       res.setHeader("X-Kastra-Evaluation-Surface", "agent_hook");
       res.end(JSON.stringify({ success: true, data: { decision: "DENY", reason: "policy" } }));
     } else if (req.method === "GET" || req.headers["x-kastra-reply-preflight"]) {
-      const response = req.method === "GET" ? get : preflight;
+      const response = req.method !== "GET" ? preflight : req.headers["x-kastra-observation-schema"] === "2" ? receiptGrant : get;
       if (response.stall) return;
       if (req.headers["x-kastra-reply-preflight"]) await preflightGate;
       res.writeHead(response.status ?? 200, { "Cache-Control": response.cache ?? "no-store", "Content-Type": "application/json" });
@@ -86,7 +88,7 @@ afterEach(async () => {
 // The only qualification is injected in this test process. Use the package
 // entry, the installed SDK's agent event bus and real loopback HTTP.
 async function start(opts: { production?: boolean; allowed?: readonly Capability[]; finalReplies?: true; plugin?: string; runtime?: string;
-  userSource?: "inbound" | "gateway"; buildHost?: string; platform?: string; config?: Record<string, unknown> } = {}) {
+  userSource?: "inbound" | "gateway"; callIdIsAttempt?: true; buildHost?: string; platform?: string; config?: Record<string, unknown> } = {}) {
   const hooks: Record<string, (...args: any[]) => any> = {};
   const off = vi.fn();
   const events = {
@@ -102,7 +104,7 @@ async function start(opts: { production?: boolean; allowed?: readonly Capability
   };
   const spy = opts.production ? undefined : vi.spyOn(observations, "registerObservations").mockImplementation(a =>
     register(a, [{ plugin: version, host: opts.buildHost ?? host, platform: opts.platform ?? platform,
-      capabilities: opts.allowed ?? all, finalReplies: opts.finalReplies, userSource: opts.userSource }]));
+      capabilities: opts.allowed ?? all, callIdIsAttempt: opts.callIdIsAttempt, finalReplies: opts.finalReplies, userSource: opts.userSource }]));
   (plugin as any).register(api);
   spy?.mockRestore();
   await service?.start();
@@ -123,6 +125,164 @@ const committed = { target, messageId: user.messageId, message: {
   role: "user", idempotencyKey: `${runId}:user`, provenance: { kind: "external_user" },
 } };
 const model = { ...target, runId, callId: "private-model-call", provider: "openai", model: "test" };
+
+const receiptBuild = { allowed: ["tools", "sessions", "tool_receipts"] } as const;
+const exec = { ...agent, toolName: "exec", toolCallId: tool.data.toolCallId, attemptId: "first" };
+
+it("negotiates opaque v2 failures independently, preserving the v1 join keys and distinct retries and nested agents", async () => {
+  const { hooks, api } = await start(receiptBuild);
+  hooks.agent({ ...tool, seq: 1, data: { ...tool.data, attemptId: exec.attemptId } });
+  await waitFor(1);
+  expect(requests.every(r => !r.headers["x-kastra-observation-schema"])).toBe(true);
+  const legacy = JSON.parse(posts()[0].raw);
+  expect(legacy.attempt_id).toMatch(uuid);
+  const read = vi.fn(() => { throw new Error("private-input"); });
+  const actors = [exec, { ...exec, attemptId: "private-retry" }, { ...exec, runId: "private-run:retry-1" },
+    { ...exec, sessionId: "private-reset" }, { ...exec, toolCallId: "private-second-call" },
+    { ...exec, sessionKey: "agent:main:subagent:private-child", sessionId: "private-child", runId: "private-child-run" }];
+  for (const ctx of actors) {
+    const event = { ...ctx, error: "private-error timeout cancelled", get params() { return read(); },
+      result: { get content() { return read(); }, details: { runId: "private-other", status: "accepted" } } };
+    expect(hooks.after_tool_call(event, ctx)).toBeUndefined();
+    hooks.after_tool_call({ ...ctx, result: { isError: true } }, ctx);
+    await waitFor(actors.indexOf(ctx) + 2);
+  }
+  expect(read).not.toHaveBeenCalled();
+  expect(api.logger.warn).not.toHaveBeenCalled();
+  expect(requests).toHaveLength(2 + actors.length * 2);
+  expect(JSON.stringify(requests)).not.toContain("private-");
+  for (const r of requests.slice(2)) {
+    expect(r.headers["x-kastra-observation-schema"]).toBe("2");
+    expect(r.headers["x-kastra-observation-revision"]).toBe(r.method === "POST" ? "23" : undefined);
+    expect(Object.keys(r.headers).some(k => k.startsWith("x-kastra-reply"))).toBe(false);
+  }
+  const rows = posts().slice(1).map(r => JSON.parse(r.raw));
+  for (const row of rows) expect(row).toEqual({ schema_version: 2, kind: "tool_receipt", stage: "tool", outcome: "failed", reason: "tool_error",
+    ...Object.fromEntries(["session_id", "run_id", "call_id", "attempt_id", "occurrence_id"].map(k => [k, expect.stringMatching(uuid)])) });
+  for (const key of ["session_id", "run_id", "call_id"]) {
+    expect(rows[0][key]).toBe(legacy[key]);
+    expect(rows[1][key]).toBe(legacy[key]);
+  }
+  expect(rows[0].attempt_id).toBe(legacy.attempt_id);
+  for (const key of ["attempt_id", "occurrence_id"]) expect(new Set(rows.map(row => row[key])).size).toBe(rows.length);
+});
+
+it("joins a stamped child across stream and after-tool callbacks without attributing it to the parent", async () => {
+  const { hooks } = await start({ allowed: [...receiptBuild.allowed, "parents"] });
+  const child = { sessionKey: "agent:main:subagent:private-child", runId: "private-child-run", sessionId: "private-child-id" };
+  const spawn = { ...exec, toolName: "sessions_spawn" };
+  const accepted = { runId: child.runId, childSessionKey: child.sessionKey, status: "accepted" };
+  hooks.after_tool_call({ ...spawn, result: { details: accepted } }, spawn);
+  hooks.subagent_spawned(accepted, { ...accepted, requesterSessionKey: exec.sessionKey });
+  hooks.model_call_started({ ...model, ...child }, child);
+  hooks.agent({ ...child, sessionId: undefined, seq: 1, stream: "tool",
+    data: { name: "exec", phase: "result", isError: true, toolCallId: exec.toolCallId, attemptId: exec.attemptId } });
+  hooks.after_tool_call({ toolName: "exec", error: "private-error", toolCallId: exec.toolCallId }, { ...exec, ...child });
+  hooks.after_tool_call({ toolName: "exec", error: "private-error", toolCallId: "wrong" }, { ...exec, runId: child.runId, toolCallId: "wrong" });
+  await waitFor(3);
+  const rows = posts().map(r => JSON.parse(r.raw));
+  const parent = rows.find(r => r.kind === "parent");
+  const result = rows.find(r => r.kind === "tool_result");
+  expect(rows.find(r => r.kind === "tool_receipt")).toMatchObject({ session_id: parent.session_id,
+    run_id: parent.run_id, call_id: result.call_id, outcome: "failed" });
+  expect(requests).toHaveLength(6);
+});
+
+it("joins native exec retries by qualified call ID even when nonzero exits report completed", async () => {
+  const { hooks } = await start({ ...receiptBuild, callIdIsAttempt: true });
+  for (const [i, exitCode] of [0, 1, 1].entries()) {
+    const toolCallId = `private-call-${i}`;
+    const ctx = { ...agent, toolName: "exec", toolCallId };
+    hooks.agent({ ...tool, ...agent, seq: i + 1, data: { name: "exec", phase: "result", toolCallId, isError: false } });
+    const event = { ...ctx, result: { details: { status: "completed", exitCode } } };
+    hooks.after_tool_call(event, ctx);
+    hooks.after_tool_call(event, ctx);
+    hooks.after_tool_call({ ...event, attemptId: null, error: "unexpected" }, ctx);
+  }
+  await waitFor(6);
+  const rows = posts().map(p => JSON.parse(p.raw));
+  const results = rows.filter(r => r.kind === "tool_result");
+  expect(new Set(results.map(r => r.attempt_id)).size).toBe(3);
+  expect(results.map(r => rows.find(x => x.kind === "tool_receipt" && x.attempt_id === r.attempt_id)?.outcome))
+    .toEqual(["succeeded", "failed", "failed"]);
+});
+
+it("keeps late tool metadata after a run abort without misreporting failure or cancelling a sibling", async () => {
+  const { hooks } = await start({ ...receiptBuild, callIdIsAttempt: true });
+  const ctx = { ...agent, toolName: "exec", toolCallId: tool.data.toolCallId };
+  hooks.agent({ ...tool, seq: 1 });
+  hooks.agent({ ...agent, stream: "lifecycle", seq: 2, data: { phase: "end", aborted: true } });
+  hooks.after_tool_call({ ...ctx, error: "private-error" }, ctx);
+  hooks.agent({ ...tool, seq: 3, data: { ...tool.data, phase: "result", name: "exec", isError: true } });
+  const sibling = { ...ctx, runId: "other-run" };
+  hooks.after_tool_call({ ...sibling, error: "private-error" }, sibling);
+  await waitFor(3);
+  const rows = posts().map(p => JSON.parse(p.raw));
+  const pair = rows.filter(r => r.kind !== "tool_receipt");
+  expect(pair.map(r => r.kind).sort()).toEqual(["tool_call", "tool_result"]);
+  expect(pair[0].attempt_id).toMatch(uuid);
+  expect(pair[0].attempt_id).toEqual(pair[1].attempt_id);
+  expect(pair[0].call_id).toEqual(pair[1].call_id);
+  expect(pair[0].run_id).toEqual(pair[1].run_id);
+  const receipt = rows.find(r => r.kind === "tool_receipt");
+  expect(receipt.outcome).toBe("failed");
+  expect(receipt.run_id).not.toBe(pair[0].run_id);
+});
+
+it("requires terminal typed exec evidence, not a generic result, a spawn acceptance, or ambiguous identity", async () => {
+  const { hooks } = await start(receiptBuild);
+  const ambiguous = { ...exec, attemptId: undefined, toolCallId: "reused" };
+  hooks.after_tool_call({ ...ambiguous, error: "private-error" }, ambiguous);
+  for (const result of [undefined, "private-ok", { isError: false }, { success: true }, { details: { status: "accepted" } },
+    { details: { status: "completed", exitCode: "0" } }, { details: { status: "running", exitCode: 0 } },
+    { details: { status: "completed", exitCode: 0, timedOut: true } }]) hooks.after_tool_call({ ...exec, result }, exec);
+  for (const ctx of [{ runId: "other" }, { toolCallId: "other" }, { sessionId: "other" }, { sessionKey: "other" },
+    { attemptId: "other" }, { agentId: "other" }, { abortSignal: AbortSignal.abort() }]) {
+    hooks.after_tool_call({ ...exec, attemptId: "first", error: "private-error" }, { ...exec, ...ctx });
+  }
+  hooks.after_tool_call({ toolName: "exec", error: "private-error" }, { ...exec, sessionId: undefined });
+  const details = [{ status: "completed", exitCode: 0 }, { status: "completed", exitCode: 1 },
+    { status: "failed", exitReason: "signal", exitCode: null }, { status: "failed", timedOut: true }];
+  for (const d of details) hooks.after_tool_call({ ...exec, result: { details: d } }, exec);
+  await waitFor(4);
+  expect(requests).toHaveLength(8);
+  const rows = posts().map(p => JSON.parse(p.raw));
+  expect(new Set(rows.map(r => r.attempt_id)).size).toBe(1);
+  expect(new Set(rows.map(r => r.occurrence_id)).size).toBe(4);
+  expect(rows.map(r => `${r.stage}:${r.outcome}:${r.reason}`).sort()).toEqual([
+    "process:failed:process_exit", "process:interrupted:process_exit", "process:succeeded:process_exit", "process:timed_out:timeout",
+  ]);
+});
+
+it("never enables receipts through ordinary tool qualification or host configuration", async () => {
+  const { hooks } = await start({ config: { toolReceipts: true } });
+  hooks.after_tool_call({ ...exec, error: "private-error" }, exec);
+  hooks.agent({ ...tool, seq: 1 });
+  await waitFor(1);
+  expect(requests).toHaveLength(2);
+  expect(JSON.parse(posts()[0].raw).schema_version).toBe(1);
+});
+
+it.each([grant, '{"schema_version":2,"revision":1,"capabilities":["tools","tool_receipts"]}',
+  '{"schema_version":2,"revision":1,"revision":2,"capabilities":["tool_receipts"]}'])
+  ("rejects an invalid v2 discovery without fallback: %s", async body => {
+    receiptGrant.body = body;
+    const { hooks, api } = await start(receiptBuild);
+    hooks.after_tool_call({ ...exec, error: "private-error" }, exec);
+    await vi.waitFor(() => expect(api.logger.warn).toHaveBeenCalledWith("[kastra] Observation never sent."));
+    expect(requests.map(r => r.method)).toEqual(["GET"]);
+  });
+
+it("requires a fresh v2 grant on retry and keeps uncertain acknowledgements private", async () => {
+  const { hooks, api } = await start(receiptBuild);
+  receipt = 503;
+  hooks.after_tool_call({ ...exec, error: "private-error" }, exec);
+  await waitFor(1);
+  receiptGrant.status = 403;
+  await vi.waitFor(() => expect(api.logger.warn.mock.calls).toEqual([["[kastra] Observation unconfirmed: cancelled."]]));
+  expect(requests.map(r => r.method)).toEqual(["GET", "POST", "GET"]);
+  expect(requests.every(r => r.headers["x-kastra-observation-schema"] === "2")).toBe(true);
+});
 
 it("requires a matching spawn, accepted tool result and child stamp at each depth", async () => {
   const { hooks } = await start(gatewayBuild);

@@ -10,10 +10,15 @@ const capabilities = {
   started: "lifecycle", waiting: "lifecycle", completed: "lifecycle", failed: "lifecycle", cancelled: "lifecycle",
   user_message: "messages", assistant_message: "messages", delivery: "delivery",
 } as const;
-export type Capability = typeof capabilities[keyof typeof capabilities];
+export type Capability = typeof capabilities[keyof typeof capabilities] | "tool_receipts";
+type ToolFact =
+  | { stage: "tool"; outcome: "failed"; reason: "tool_error" }
+  | { stage: "process"; outcome: "succeeded" | "failed" | "interrupted"; reason: "process_exit" }
+  | { stage: "process"; outcome: "timed_out"; reason: "timeout" };
 type Signal =
   | { kind: "session"; session: string; sessionId: string }
-  | { kind: "tool_call" | "tool_result"; session: string; sessionId?: string; run: string; call: string }
+  | { kind: "tool_call" | "tool_result"; session: string; sessionId?: string; run: string; call: string; attempt?: string }
+  | ({ kind: "tool_receipt"; session: string; sessionId: string; run: string; call: string; attempt: string } & ToolFact)
   | { kind: "parent"; session: string; sessionId: string; run: string; parent: string; caller?: { session: string; sessionId: string } }
   | { kind: "started" | "waiting" | "completed" | "failed" | "cancelled"; session: string; sessionId?: string; run: string; sequence: number }
   | { kind: "user_message" | "assistant_message"; session: string; sessionId: string; run?: string; turn?: string; message: string;
@@ -62,12 +67,22 @@ function encode(scope: Binding, version: string, event: Signal) {
   const run_id = "run" in event && event.run ? id("run", session_id, event.run) : undefined;
   const turn_id = "turn" in event && event.turn ? id("turn", session_id, event.turn) : undefined;
   const call_id = "call" in event ? id("call", session_id, event.run, event.call) : undefined;
+  const attempt_id = "attempt" in event && event.attempt ? id("tool-attempt", call_id!, event.attempt) : undefined;
+  if (event.kind === "tool_receipt") {
+    // A repeated call ID alone cannot distinguish a retry from redelivery.
+    if (!attempt_id) throw new Error("Missing tool attempt");
+    const { stage, outcome, reason } = event;
+    const occurrence_id = id("tool-receipt", attempt_id, stage, outcome, reason);
+    const body = JSON.stringify({ schema_version: 2, kind: event.kind, occurrence_id, session_id, run_id, call_id,
+      attempt_id, stage, outcome, reason });
+    return { body, run_id };
+  }
   const sequence = "sequence" in event ? event.sequence : undefined;
-  const occurrence_id = id("occurrence", event.kind, session_id, message_id ?? call_id ?? run_id ?? session_id, sequence ?? 0);
+  const occurrence_id = id("occurrence", event.kind, session_id, message_id ?? attempt_id ?? call_id ?? run_id ?? session_id, sequence ?? 0);
   const parent_session_id = event.kind === "parent" && event.caller
     ? id("session", event.caller.session, event.caller.sessionId) : undefined;
   const reply_to_run_id = event.kind === "assistant_message" && event.continuation ? id("run", session_id, event.continuation.run) : undefined;
-  const body = JSON.stringify({ schema_version: 1, kind: event.kind, occurrence_id, session_id, run_id, reply_to_run_id, turn_id, call_id, message_id,
+  const body = JSON.stringify({ schema_version: 1, kind: event.kind, occurrence_id, session_id, run_id, reply_to_run_id, turn_id, call_id, attempt_id, message_id,
     parent_run_id: event.kind === "parent" ? id("run", parent_session_id ?? session_id, event.parent) : undefined, parent_session_id, sequence });
   return { body, run_id, reply_to_run_id, turn_id, message_id };
 }
@@ -97,10 +112,10 @@ async function readGrant(response: Response) {
   return grant;
 }
 
-async function observationGrant(response: Response) {
+async function observationGrant(response: Response, receipts: boolean) {
   const grant = await readGrant(response);
-  const known: readonly string[] = Object.values(capabilities);
-  if (grant?.schema_version !== 1 ||
+  const known: readonly string[] = receipts ? ["tool_receipts"] : Object.values(capabilities);
+  if (grant?.schema_version !== (receipts ? 2 : 1) ||
       Object.keys(grant).length !== 3 || !Number.isSafeInteger(grant.revision) || grant.revision <= 0 ||
       !Array.isArray(grant.capabilities) || new Set(grant.capabilities).size !== grant.capabilities.length ||
       !grant.capabilities.every((c: unknown) => typeof c === "string" && known.includes(c))) return;
@@ -113,7 +128,8 @@ const backoff = [250, 750, 2000];
 const transient = new Set([408, 500, 502, 503, 504]);
 // Shared completion state only. Jobs never reference a host event, link or reader.
 type Receipt = { accepted?: Promise<boolean>; consumed: boolean };
-type Job = { metadata: string; required: Capability[]; expires: number; receipt?: Receipt };
+type Outcome = "never sent" | "unconfirmed" | "rejected" | "acknowledged";
+type Job = { metadata: string; required: Capability[]; expires: number; receipt?: Receipt; outcome: Outcome };
 type Result = boolean | "retry";
 
 export function createObserver(scope: Binding, version: string, allowed: readonly Capability[], stopped: AbortSignal,
@@ -122,10 +138,12 @@ export function createObserver(scope: Binding, version: string, allowed: readonl
   const priority: Job[] = [];
   const ordinary: Job[] = [];
   const warned = new Set<string>();
-  function exhausted(reason: "backlog full" | "expired" | "retry limit") {
-    if (warned.has(reason) || stopped.aborted) return;
-    warned.add(reason);
-    try { warn(`[kastra] Observation metadata dropped: ${reason}.`); } catch { /* Never affect enforcement. */ }
+  function report({ outcome }: Job, reason?: "backlog full" | "expired" | "retry limit" | "cancelled") {
+    if (outcome === "acknowledged") return;
+    const message = `[kastra] Observation ${outcome}${reason ? `: ${reason}` : ""}.`;
+    if (warned.has(message)) return;
+    warned.add(message);
+    try { warn(message); } catch { /* Never affect enforcement. */ }
   }
   // Only opaque identities and user receipt completion, never answers or grants.
   // Keep the link through preflight so a competing prompt can cancel a pending upload.
@@ -133,17 +151,20 @@ export function createObserver(scope: Binding, version: string, allowed: readonl
   const users = new Map<string, Anchor>();
   const runless = new Set<string>();
   const cancelled = new Set<string>();
+  const toolReceipts = new Set<string>();
   // This revision can only disqualify old work, never authorize a POST.
   let observedRevision: string | undefined;
   let deferred = new AbortController();
   function discard() {
+    const waiting = priority[0] ?? ordinary[0];
     priority.length = ordinary.length = 0;
     // Disarm old links without allowing duplicate callbacks to re-arm them.
     for (const user of users.values()) user.receipt.consumed = true;
     deferred.abort();
     deferred = new AbortController();
+    if (waiting) report(waiting, "cancelled");
   }
-  stopped.addEventListener("abort", () => { discard(); users.clear(); runless.clear(); cancelled.clear(); }, { once: true });
+  stopped.addEventListener("abort", () => { discard(); users.clear(); runless.clear(); cancelled.clear(); toolReceipts.clear(); }, { once: true });
   async function stillBound(signal: AbortSignal) {
     const current = await readBinding(signal).catch(() => undefined);
     signal.throwIfAborted();
@@ -155,15 +176,18 @@ export function createObserver(scope: Binding, version: string, allowed: readonl
     if (status === 401 || status === 403 || status === 409) discard();
     return transient.has(status) ? "retry" : false;
   }
-  async function send({ required, metadata, expires }: Job, queued: boolean, text?: string, user?: Anchor): Promise<Result> {
+  async function send(job: Job, queued: boolean, text?: string, user?: Anchor): Promise<Result> {
+    const { required, metadata, expires } = job;
     const remaining = Math.ceil(expires - performance.now());
-    if (remaining <= 0) { exhausted("expired"); return false; }
+    if (remaining <= 0) return false;
     const accepted = user?.receipt.accepted;
     const epoch = deferred.signal;
     const timeout = AbortSignal.timeout(Math.min(1500, remaining));
     const signal = AbortSignal.any(queued ? [stopped, epoch, timeout] : [stopped, timeout]);
     const endpoint = scope.base + "/api/v1/edge/devices/observations";
+    const receipts = required[0] === "tool_receipts";
     const headers = {
+      ...(receipts ? { "X-Kastra-Observation-Schema": "2" } : {}),
       Authorization: `Bearer ${scope.token}`, "Cache-Control": "no-cache, no-store",
       "X-Kastra-Observation-Binding": scope.binding, "X-Kastra-Adapter": "openclaw", "X-Kastra-Adapter-Version": version,
     };
@@ -176,7 +200,7 @@ export function createObserver(scope: Binding, version: string, allowed: readonl
         await get.body?.cancel().catch(() => {});
         return failed(get.status);
       }
-      const grant = await observationGrant(get);
+      const grant = await observationGrant(get, receipts);
       if (!grant || signal.aborted) return false;
       const { revision } = grant;
       if (epoch.aborted && observedRevision !== revision) return false;
@@ -204,7 +228,13 @@ export function createObserver(scope: Binding, version: string, allowed: readonl
         postHeaders["X-Kastra-Reply-Revision"] = policyRevision;
         postHeaders["X-Kastra-Reply-Event"] = Buffer.from(metadata).toString("base64url");
       }
+      // Discovery and preflight cannot store an event. Once the receipt POST
+      // starts, only a 204 can resolve uncertainty from an earlier attempt.
+      const firstSubmission = job.outcome === "never sent";
+      job.outcome = "unconfirmed";
       const receipt = await fetch(endpoint, { signal, redirect: "manual", method: "POST", body: uploading ? text : metadata, headers: postHeaders });
+      if (receipt.status === 204) job.outcome = "acknowledged";
+      else if (firstSubmission && receipt.status >= 400 && receipt.status < 500 && !transient.has(receipt.status)) job.outcome = "rejected";
       await receipt.body?.cancel().catch(() => {});
       return receipt.status === 204 || (!uploading && failed(receipt.status));
     } catch (error) {
@@ -223,13 +253,16 @@ export function createObserver(scope: Binding, version: string, allowed: readonl
     }
     for (const ms of backoff) {
       if (result !== "retry" || signal.aborted) break;
-      if (performance.now() + ms >= job.expires) return exhausted("expired");
-      await delay(ms, undefined, { signal, ref: false });
-      if (signal.aborted) return;
+      if (performance.now() + ms >= job.expires) return report(job, "expired");
+      await delay(ms, undefined, { signal, ref: false }).catch(() => {});
+      if (signal.aborted) break;
       result = await send(job, true);
     }
     if (job.receipt && result === true && !signal.aborted) job.receipt.accepted = Promise.resolve(true);
-    if (result === "retry" && !signal.aborted) exhausted("retry limit");
+    if (job.outcome === "rejected") return report(job);
+    if (signal.aborted) return report(job, "cancelled");
+    if (performance.now() >= job.expires) return report(job, "expired");
+    report(job, result === "retry" ? "retry limit" : undefined);
   }
   function start(job: Job, queued: boolean, text?: string, user?: Anchor) {
     pending++;
@@ -240,20 +273,26 @@ export function createObserver(scope: Binding, version: string, allowed: readonl
       // A sustained priority stream must not keep stale ordinary jobs alive.
       const now = performance.now();
       for (const queue of [priority, ordinary]) {
-        while (queue[0]?.expires <= now) { queue.shift(); exhausted("expired"); }
+        while (queue[0]?.expires <= now) report(queue.shift()!, "expired");
       }
       const next = priority.shift() ?? ordinary.shift();
       if (next) start(next, true);
     });
   }
   return (event: Signal, reply?: { valid: boolean } | (() => string | undefined)) => {
-    const required: Capability[] = [capabilities[event.kind]];
+    const required: Capability[] = [event.kind === "tool_receipt" ? "tool_receipts" : capabilities[event.kind]];
+    if (event.kind === "tool_receipt" && (!allowed.includes("sessions") || !allowed.includes("tools"))) return;
     if (event.kind === "parent" && event.caller) required.push("sessions");
     const continuation = event.kind === "assistant_message" ? event.continuation : undefined;
     if (continuation) required.push("sessions", "parents", "lifecycle");
     if (stopped.aborted || !required.every(c => allowed.includes(c))) return;
     const { body, run_id, reply_to_run_id, turn_id, message_id } = encode(scope, version, event);
     if (Buffer.byteLength(body) > 1024) return;
+    if (event.kind === "tool_receipt") {
+      if (toolReceipts.has(body)) return;
+      if (toolReceipts.size >= 256) toolReceipts.delete(toolReceipts.values().next().value!);
+      toolReceipts.add(body);
+    }
     // The same commit may be published twice. This ID already includes the
     // transcript namespace, session key, incarnation, binding and build.
     if (event.kind === "user_message" && message_id && (!run_id || event.runlessInput)) {
@@ -273,9 +312,9 @@ export function createObserver(scope: Binding, version: string, allowed: readonl
       if (cancelled.size >= 256) cancelled.delete(cancelled.values().next().value!);
       cancelled.add(run_id);
     }
-    const job: Job = { required, metadata: body, expires: performance.now() + 15_000 };
+    const job: Job = { required, metadata: body, expires: performance.now() + 15_000, outcome: "never sent" };
     const urgent = event.kind === "user_message" || ["sessions", "parents", "lifecycle"].includes(required[0]);
-    if (pending >= concurrency && priority.length + ordinary.length >= (urgent ? backlog : backlog - 32)) return exhausted("backlog full");
+    if (pending >= concurrency && priority.length + ordinary.length >= (urgent ? backlog : backlog - 32)) return report(job, "backlog full");
     if (key && message_id && event.kind === "user_message" && typeof reply === "object" && !anchor) {
       if (users.size >= 256) {
         const oldest = users.keys().next().value!;

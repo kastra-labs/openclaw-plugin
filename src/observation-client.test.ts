@@ -76,7 +76,35 @@ it("recovers after a stalled discovery without blocking the host", async () => {
   await vi.waitFor(() => expect(ops()).toEqual(["discover", "discover", "metadata"]), { timeout: 3000 });
 });
 
-it.each(["revision", "capabilities"])("drops an ambiguous receipt when rediscovery changes %s", async change => {
+it.each([204, 409, 422])("preserves ambiguity after a stored POST times out unless the duplicate is acknowledged (%i)", async status => {
+  const stored = new Set<string>();
+  respond = op => {
+    if (op !== "metadata") return;
+    const body = metadata().at(-1)!.body;
+    if (stored.has(body)) return status;
+    stored.add(body);
+    return "stall";
+  };
+  emit(user, { valid: true });
+  await vi.waitFor(() => expect(metadata()).toHaveLength(2), { timeout: 3000 });
+  expect(metadata()[1]).toEqual(metadata()[0]);
+  expect(stored.size).toBe(1);
+  if (status === 204) {
+    emit(answer, () => "private-answer");
+    await vi.waitFor(() => expect(ops()).toContain("text"));
+    expect(warn).not.toHaveBeenCalled();
+  } else {
+    await vi.waitFor(() => expect(warn.mock.calls).toEqual([[status === 409 ?
+      "[kastra] Observation unconfirmed: cancelled." : "[kastra] Observation unconfirmed."]]));
+    respond = () => undefined;
+    const read = vi.fn(() => "private-answer");
+    emit(answer, read);
+    await vi.waitFor(() => expect(metadata()).toHaveLength(3));
+    expect(read).not.toHaveBeenCalled();
+  }
+});
+
+it.each(["revision", "capabilities"])("leaves an ambiguous receipt unconfirmed when rediscovery changes %s", async change => {
   respond = op => {
     if (op !== "metadata") return;
     if (change === "revision") revision++;
@@ -87,6 +115,8 @@ it.each(["revision", "capabilities"])("drops an ambiguous receipt when rediscove
   await vi.waitFor(() => expect(requests).toHaveLength(3));
   await delay(350);
   expect(ops()).toEqual(["discover", "metadata", "discover"]);
+  expect(warn.mock.calls).toEqual([[change === "revision" ?
+    "[kastra] Observation unconfirmed: cancelled." : "[kastra] Observation unconfirmed."]]);
 });
 
 it.each(["stop", "rebind", "refuse", "redirect"])("never retries after %s", async reason => {
@@ -97,6 +127,19 @@ it.each(["stop", "rebind", "refuse", "redirect"])("never retries after %s", asyn
   if (reason === "rebind") writeFileSync(join(dir, "config.toml"), 'device_handle = "different"');
   await delay(400);
   expect(ops()).toEqual(["discover", "metadata"]);
+  expect(warn.mock.calls).toEqual([[reason === "refuse" ? "[kastra] Observation rejected." :
+    reason === "redirect" ? "[kastra] Observation unconfirmed." : "[kastra] Observation unconfirmed: cancelled."]]);
+});
+
+it("separates queued work from in-flight submissions on withdrawal", async () => {
+  respond = op => op === "metadata" ? "stall" : undefined;
+  for (let i = 0; i < 18; i++) emit({ ...tool, call: `private-${i}` });
+  await vi.waitFor(() => expect(metadata()).toHaveLength(16));
+  stop.abort();
+  await vi.waitFor(() => expect(warn.mock.calls).toEqual([
+    ["[kastra] Observation never sent: cancelled."], ["[kastra] Observation unconfirmed: cancelled."],
+  ]));
+  expect(ops()).toHaveLength(32);
 });
 
 it("bounds a tool burst, keeps reserved metadata and never reads a backlogged answer", async () => {
@@ -118,7 +161,7 @@ it("bounds a tool burst, keeps reserved metadata and never reads a backlogged an
   expect(read).not.toHaveBeenCalled();
   expect(requests).toHaveLength(rows.length * 2);
   expect(JSON.stringify(requests)).not.toContain("private-");
-  expect(warn.mock.calls).toEqual([["[kastra] Observation metadata dropped: backlog full."]]);
+  expect(warn.mock.calls).toEqual([["[kastra] Observation never sent: backlog full."]]);
 });
 
 it.each(["initial attempt", "backoff"])("allows one later final after recovery, not the answer from %s", async phase => {
@@ -159,14 +202,22 @@ it("never retries text or its preflight after the server loses the acknowledgeme
   await vi.waitFor(() => expect(ops()).toContain("text"));
   await delay(400);
   expect(ops().sort()).toEqual(["discover", "discover", "metadata", "preflight", "text"]);
+  expect(warn.mock.calls).toEqual([["[kastra] Observation unconfirmed."]]);
 });
 
-it("bounds retries and reports exhaustion once without identifiers or transport details", async () => {
-  respond = () => 503;
+it.each(["discover", "metadata"])("bounds retries and reports %s exhaustion once without identifiers or transport details", async phase => {
+  respond = op => op === phase ? 503 : undefined;
   emit(user, { valid: true });
   emit(answer, () => "private-answer");
   await vi.waitFor(() => expect(warn).toHaveBeenCalled(), { timeout: 4200 });
   await delay(100);
-  expect(ops()).toEqual(Array(8).fill("discover"));
-  expect(warn.mock.calls).toEqual([["[kastra] Observation metadata dropped: retry limit."]]);
+  expect(ops().filter(op => op === "discover")).toHaveLength(8);
+  if (phase === "discover") {
+    expect(ops()).toEqual(Array(8).fill("discover"));
+    expect(warn.mock.calls).toEqual([["[kastra] Observation never sent: retry limit."]]);
+  } else {
+    expect(metadata()).toHaveLength(8);
+    expect(new Set(metadata().map(r => r.body)).size).toBe(2);
+    expect(warn.mock.calls).toEqual([["[kastra] Observation unconfirmed: retry limit."]]);
+  }
 });
