@@ -1046,7 +1046,28 @@ it("deduplicates stable identities and separates bindings, builds and concurrent
   }
 });
 
-it("requires opt-in, exact qualification and a dedicated Edge binding; production is unqualified", async () => {
+it("qualifies production only for its exact plugin, host and platform", async () => {
+  const real = { platform: process.platform, arch: process.arch };
+  const set = (platform: string, arch: string) => {
+    Object.defineProperty(process, "platform", { value: platform });
+    Object.defineProperty(process, "arch", { value: arch });
+  };
+  try {
+    set("darwin", "arm64");
+    expect((await start({ production: true, runtime: "2026.11.6" })).service).toBeDefined();
+    for (const opts of [{ runtime: "2026.11.7" }, { runtime: "2026.11.6", plugin: "0.4.0" }]) {
+      expect((await start({ production: true, ...opts })).service).toBeUndefined();
+    }
+    for (const [os, arch] of [["darwin", "x64"], ["linux", "arm64"], ["win32", "arm64"]]) {
+      set(os, arch);
+      expect((await start({ production: true, runtime: "2026.11.6" })).service).toBeUndefined();
+    }
+  } finally {
+    set(real.platform, real.arch);
+  }
+});
+
+it("requires opt-in, exact qualification and a dedicated Edge binding; other hosts are unqualified", async () => {
   for (const opts of [{ production: true }, { config: { observeActivity: undefined, governMessages: true } },
     { config: { observeActivity: "true" } }, { plugin: version + "-dev" }, { runtime: host + "-dev" }, { platform: "other-arch" }, { allowed: [] }]) {
     const { hooks, service } = await start(opts);
