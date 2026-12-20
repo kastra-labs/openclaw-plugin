@@ -7,6 +7,7 @@ import { normalizeBaseUrl } from "./urls.js";
 type Qualification = {
   plugin: string; host: string; platform: string; capabilities: readonly Capability[];
   finalReplies?: true; userSource?: "inbound" | "gateway";
+  callIdIsAttempt?: true;
 };
 // Each row is a real build qualified end to end on that host and platform.
 // SDK fixtures are not qualification. No config or hook can add rows.
@@ -25,6 +26,58 @@ function agreed(a: unknown, b: unknown) {
 }
 
 type Row = Record<string, unknown>;
+
+// Use one identity convention per qualified host. A malformed or newly
+// present attempt field must never fall back to a different join key.
+function attemptId(native: boolean, call: string | undefined, a: unknown, b?: unknown) {
+  if (!native) return agreed(a, b);
+  return a === undefined && b === undefined ? call : undefined;
+}
+
+// Only the hook envelope identifies the invocation. In particular, a spawn
+// result may contain the *child's* run and session, not the caller's.
+function toolReceipt(emit: ReturnType<typeof createObserver>, runs: ReturnType<typeof runEvidence>, event: Row, ctx: Row, native: boolean) {
+  const session = agreed(ctx.sessionKey, event.sessionKey);
+  const sessionId = agreed(ctx.sessionId, event.sessionId);
+  const run = agreed(ctx.runId, event.runId);
+  const call = agreed(ctx.toolCallId, event.toolCallId);
+  const attempt = attemptId(native, call, ctx.attemptId, event.attemptId);
+  if (!session || !run || !call || !identifier(event.toolName) || ctx.toolName !== event.toolName ||
+      (!sessionId && (ctx.sessionId !== undefined || event.sessionId !== undefined)) ||
+      !attempt ||
+      (ctx.agentId !== undefined && event.agentId !== undefined && ctx.agentId !== event.agentId)) return;
+  const incarnation = runs.receiptSession(run, session, sessionId);
+  if (!incarnation) return;
+  const identity = { kind: "tool_receipt", session, sessionId: incarnation, run, call, attempt } as const;
+  const failed = (typeof event.error === "string" && event.error.length > 0) || event.isError === true;
+  if (failed) emit({ ...identity, stage: "tool", outcome: "failed", reason: "tool_error" });
+  const result = event.result as Row | undefined;
+  if (!failed && result?.isError === true) emit({ ...identity, stage: "tool", outcome: "failed", reason: "tool_error" });
+
+  // A returned envelope (even isError:false) is not success. OpenClaw exec
+  // can report "completed" for a nonzero exit. Never parse output or errors.
+  if (event.toolName !== "exec" || !result || typeof result !== "object" || Array.isArray(result)) return;
+  const details = result.details as Row | undefined;
+  if (!details || typeof details !== "object" || Array.isArray(details)) return;
+  const { status, exitCode, exitReason, exitSignal, timedOut, noOutputTimedOut } = details;
+  if (status !== "completed" && status !== "failed") return;
+  if (timedOut === true || noOutputTimedOut === true) {
+    if (status === "failed" && (exitReason === undefined || exitReason === "overall-timeout" || exitReason === "no-output-timeout")) {
+      emit({ ...identity, stage: "process", outcome: "timed_out", reason: "timeout" });
+    }
+    return;
+  }
+  if ((timedOut !== undefined && timedOut !== false) || (noOutputTimedOut !== undefined && noOutputTimedOut !== false)) return;
+  if (status === "failed" && (exitReason === "signal" || exitReason === "manual-cancel") && exitCode == null) {
+    emit({ ...identity, stage: "process", outcome: "interrupted", reason: "process_exit" });
+    return;
+  }
+  if (exitSignal != null || (exitReason !== undefined && exitReason !== "exit") ||
+      typeof exitCode !== "number" || !Number.isSafeInteger(exitCode) || exitCode < 0 || exitCode > 255) return;
+  if (exitCode === 0 && (status !== "completed" || event.error !== undefined || (event.isError !== undefined && event.isError !== false) ||
+      (result.isError !== undefined && result.isError !== false) || details.failureKind !== undefined)) return;
+  emit({ ...identity, stage: "process", outcome: exitCode === 0 ? "succeeded" : "failed", reason: "process_exit" });
+}
 
 // OpenClaw stores inter-agent work and system notifications under role=user.
 function internalInput(provenance: Row | undefined) {
@@ -52,7 +105,7 @@ function runEvidence(emit: ReturnType<typeof createObserver>) {
   type Owner = Scope & { run: string };
   type Entry = { owner?: Owner; ambiguous?: boolean; input?: Input; sent?: boolean; valid: boolean;
     childKey?: string; requester?: string; caller?: Owner; linked?: boolean;
-    delegated?: boolean; incomplete?: boolean; started?: boolean; ended?: boolean; yielded?: boolean;
+    delegated?: boolean; incomplete?: boolean; started?: boolean; ended?: boolean; yielded?: boolean; aborted?: boolean;
     settle?: { source: string; agent: string; message: string; tool: string } };
   const runs = new Map<string, Entry>();
   function entry(key: string) {
@@ -165,6 +218,14 @@ function runEvidence(emit: ReturnType<typeof createObserver>) {
       value.owner ??= owner;
       link(value);
       pair(value);
+    },
+    // Never mutate v1 links from a receipt-only hook. A missing incarnation
+    // can only be supplied by this exact run, not a session's latest stamp.
+    receiptSession(run: string, session: string, sessionId?: string) {
+      const value = runs.get(`${run}:user`);
+      const owner = value?.owner;
+      if (value?.aborted || value?.ambiguous || (owner && (owner.session !== session || (sessionId && owner.sessionId !== sessionId)))) return;
+      return sessionId ?? owner?.sessionId;
     },
     tool(run: string, session: string, sessionId?: string) {
       const value = runs.get(`${run}:user`);
@@ -331,13 +392,18 @@ export function registerObservations(api: OpenClawPluginApi, builds = qualifiedB
   const useInbound = build.finalReplies === true && build.userSource === "inbound" && allowed.includes("messages");
   const useGateway = build.userSource === "gateway" && allowed.includes("messages");
   const useSpawns = allowed.includes("sessions") && allowed.includes("parents");
+  const trackSpawns = useSpawns || (build.finalReplies && allowed.includes("messages"));
+  const useReceipts = allowed.includes("tool_receipts") && allowed.includes("tools") && allowed.includes("sessions");
+  const native = build.callIdIsAttempt === true;
   let evidence: ReturnType<typeof runEvidence> | undefined;
   let inbound: ReturnType<typeof inboundUsers> | undefined;
   let observe: ReturnType<typeof createObserver> | undefined;
+  let receipts: ReturnType<typeof createObserver> | undefined;
   let controller: AbortController | undefined;
   const unsubscribe: (() => void)[] = [];
   function stop() {
     observe = undefined;
+    receipts = undefined;
     inbound = undefined;
     evidence = undefined;
     controller?.abort();
@@ -361,10 +427,10 @@ export function registerObservations(api: OpenClawPluginApi, builds = qualifiedB
     }
     evidence.stamp(run, session, sessionId);
   }));
-  if (useSpawns || (build.finalReplies && allowed.includes("messages"))) {
+  if (trackSpawns || useReceipts) {
     // The spawn callback repeats the child's run. Only the accepted tool
     // result identifies the caller. Require both and a stamped child run.
-    api.on("subagent_spawned", isolated((event, ctx) => {
+    if (trackSpawns) api.on("subagent_spawned", isolated((event, ctx) => {
       const run = agreed(event.runId, ctx.runId);
       const key = agreed(event.childSessionKey, ctx.childSessionKey);
       if (!run || !key || !identifier(ctx.requesterSessionKey)) return;
@@ -372,7 +438,8 @@ export function registerObservations(api: OpenClawPluginApi, builds = qualifiedB
       inbound?.(run);
     }));
     api.on("after_tool_call", isolated((event, ctx) => {
-      if (!evidence || event.toolName !== "sessions_spawn" || ctx.toolName !== event.toolName || event.error !== undefined ||
+      if (receipts && evidence && !ctx.abortSignal?.aborted) isolated(toolReceipt)(receipts, evidence, event, ctx, native);
+      if (!trackSpawns || !evidence || event.toolName !== "sessions_spawn" || ctx.toolName !== event.toolName || event.error !== undefined ||
           ctx.abortSignal?.aborted || !agreed(event.toolCallId, ctx.toolCallId)) return;
       const parent = agreed(event.runId, ctx.runId);
       const session = ctx.sessionKey;
@@ -469,6 +536,8 @@ export function registerObservations(api: OpenClawPluginApi, builds = qualifiedB
           ? await finalAnswerReader().catch(() => undefined) : undefined;
         if (signal.aborted) return;
         const emit = createObserver(scope, version, allowed, signal, message => api.logger.warn(message));
+        // An ungranted v2 discovery (403) must not discard v1 jobs or anchors.
+        if (useReceipts) receipts = createObserver(scope, version, allowed, signal, message => api.logger.warn(message));
         const events = api.runtime.events;
         const runs = runEvidence(emit);
         evidence = runs;
@@ -481,12 +550,21 @@ export function registerObservations(api: OpenClawPluginApi, builds = qualifiedB
             const phase = data.phase;
             if (stream === "tool" && (phase === "start" || phase === "result") && identifier(data.toolCallId)) {
               emit({ kind: phase === "start" ? "tool_call" : "tool_result", session, run,
+                attempt: useReceipts ? attemptId(native, data.toolCallId, data.attemptId) : undefined,
                 sessionId: runs.tool(run, session, sessionId), call: data.toolCallId });
+              if (receipts && phase === "result" && identifier(data.name)) {
+                toolReceipt(receipts, runs, { toolName: data.name, toolCallId: data.toolCallId, attemptId: data.attemptId,
+                  runId: data.runId, sessionKey: data.sessionKey, sessionId: data.sessionId, isError: data.isError, result: data.result },
+                  { toolName: data.name, runId: run, sessionKey: session, sessionId }, native);
+              }
             }
             if (stream !== "lifecycle") return;
             // Disarm even pending preflights before a stamp can pair the input.
             // Tool identity remains useful after cancellation or delegation.
             const terminal = phase === "end" || phase === "error";
+            // OpenClaw can report an ordinary tool error after cancelling the
+            // run, without an abort signal. Keep the pair, not a guessed outcome.
+            if (terminal && data.aborted === true) runs.replyLink(run).aborted = true;
             if ((terminal && (phase === "error" || data.aborted === true || (data.yielded === true && !runs.replyLink(run).delegated))) ||
                 (phase === "start" && identifier(data.parentRunId) && data.parentRunId !== run)) {
               runs.replyLink(run).valid = false;
