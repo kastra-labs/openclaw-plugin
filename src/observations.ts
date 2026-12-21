@@ -14,6 +14,9 @@ type Qualification = {
 const qualifiedBuilds: readonly Qualification[] = [
   { plugin: "0.4.1", host: "2026.11.6", platform: "darwin-arm64",
     capabilities: ["sessions", "parents", "lifecycle", "tools", "messages"], userSource: "gateway", finalReplies: true },
+  // The live Gateway did not mark final answers. Keep message metadata only.
+  { plugin: "0.4.2", host: "2026.11.6", platform: "darwin-arm64",
+    capabilities: ["sessions", "parents", "lifecycle", "tools", "messages", "tool_receipts"], userSource: "gateway", callIdIsAttempt: true },
 ];
 
 function identifier(value: unknown): value is string {
@@ -43,6 +46,7 @@ function toolReceipt(emit: ReturnType<typeof createObserver>, runs: ReturnType<t
   const call = agreed(ctx.toolCallId, event.toolCallId);
   const attempt = attemptId(native, call, ctx.attemptId, event.attemptId);
   if (!session || !run || !call || !identifier(event.toolName) || ctx.toolName !== event.toolName ||
+      (event.aborted !== undefined && event.aborted !== false) ||
       (!sessionId && (ctx.sessionId !== undefined || event.sessionId !== undefined)) ||
       !attempt ||
       (ctx.agentId !== undefined && event.agentId !== undefined && ctx.agentId !== event.agentId)) return;
@@ -59,23 +63,34 @@ function toolReceipt(emit: ReturnType<typeof createObserver>, runs: ReturnType<t
   if (event.toolName !== "exec" || !result || typeof result !== "object" || Array.isArray(result)) return;
   const details = result.details as Row | undefined;
   if (!details || typeof details !== "object" || Array.isArray(details)) return;
-  const { status, exitCode, exitReason, exitSignal, timedOut, noOutputTimedOut } = details;
+  const { status, exitCode, exitReason, exitSignal, timedOut, noOutputTimedOut, failureKind } = details;
   if (status !== "completed" && status !== "failed") return;
+  if ((timedOut !== undefined && typeof timedOut !== "boolean") ||
+      (noOutputTimedOut !== undefined && typeof noOutputTimedOut !== "boolean") ||
+      (exitSignal != null && !(typeof exitSignal === "string" && /^SIG[A-Z0-9]+$/.test(exitSignal)) &&
+        !(typeof exitSignal === "number" && Number.isSafeInteger(exitSignal) && exitSignal > 0 && exitSignal <= 127))) return;
+  // A timeout may terminate via a signal. It is not a second interruption
+  // or a normal numeric exit. Reject conflicting supervisor classifications.
   if (timedOut === true || noOutputTimedOut === true) {
-    if (status === "failed" && (exitReason === undefined || exitReason === "overall-timeout" || exitReason === "no-output-timeout")) {
-      emit({ ...identity, stage: "process", outcome: "timed_out", reason: "timeout" });
-    }
+    const kind = exitReason ?? failureKind;
+    if (status !== "failed" || exitCode != null || timedOut === false ||
+        (kind !== undefined && kind !== "overall-timeout" && kind !== "no-output-timeout") ||
+        (exitReason !== undefined && exitReason !== kind) || (failureKind !== undefined && failureKind !== kind) ||
+        (kind === "overall-timeout" && noOutputTimedOut) || (kind === "no-output-timeout" && noOutputTimedOut === false)) return;
+    emit({ ...identity, stage: "process", outcome: "timed_out", reason: "timeout" });
     return;
   }
-  if ((timedOut !== undefined && timedOut !== false) || (noOutputTimedOut !== undefined && noOutputTimedOut !== false)) return;
   if (status === "failed" && (exitReason === "signal" || exitReason === "manual-cancel") && exitCode == null) {
+    if (failureKind !== undefined && failureKind !== "signal" && failureKind !== "aborted") return;
     emit({ ...identity, stage: "process", outcome: "interrupted", reason: "process_exit" });
     return;
   }
   if (exitSignal != null || (exitReason !== undefined && exitReason !== "exit") ||
       typeof exitCode !== "number" || !Number.isSafeInteger(exitCode) || exitCode < 0 || exitCode > 255) return;
+  if (failureKind !== undefined && !(status === "failed" &&
+      ((exitCode === 126 && failureKind === "shell-not-executable") || (exitCode === 127 && failureKind === "shell-command-not-found")))) return;
   if (exitCode === 0 && (status !== "completed" || event.error !== undefined || (event.isError !== undefined && event.isError !== false) ||
-      (result.isError !== undefined && result.isError !== false) || details.failureKind !== undefined)) return;
+      (result.isError !== undefined && result.isError !== false))) return;
   emit({ ...identity, stage: "process", outcome: exitCode === 0 ? "succeeded" : "failed", reason: "process_exit" });
 }
 
@@ -542,20 +557,26 @@ export function registerObservations(api: OpenClawPluginApi, builds = qualifiedB
         const runs = runEvidence(emit);
         evidence = runs;
         if (finalText || useGateway || allowed.includes("tools") || allowed.includes("lifecycle") || allowed.includes("parents")) {
-          unsubscribe.push(events.onAgentEvent(isolated(({ sessionKey: session, sessionId, runId: run, stream, data, seq }) => {
+          unsubscribe.push(events.onAgentEvent(isolated(({ sessionKey: session, sessionId, runId: run, stream, data, seq, agentId }) => {
             if (signal.aborted) return;
             if (!identifier(session) || !identifier(run) || !Number.isSafeInteger(seq) || seq <= 0) return;
             if (sessionId !== undefined && !identifier(sessionId)) return;
             const identity = { session, sessionId, run };
             const phase = data.phase;
             if (stream === "tool" && (phase === "start" || phase === "result") && identifier(data.toolCallId)) {
+              // Use the same incarnation for both schemas, even when only
+              // the tool envelope has it. Never enrich a disputed identity.
+              const id = useReceipts ? agreed(sessionId, data.sessionId) : sessionId;
+              const disputed = useReceipts && ((!id && data.sessionId !== undefined) ||
+                !agreed(run, data.runId) || !agreed(session, data.sessionKey));
               emit({ kind: phase === "start" ? "tool_call" : "tool_result", session, run,
-                attempt: useReceipts ? attemptId(native, data.toolCallId, data.attemptId) : undefined,
-                sessionId: runs.tool(run, session, sessionId), call: data.toolCallId });
-              if (receipts && phase === "result" && identifier(data.name)) {
+                attempt: useReceipts && !disputed ? attemptId(native, data.toolCallId, data.attemptId) : undefined,
+                sessionId: runs.tool(run, session, disputed ? sessionId : id), call: data.toolCallId });
+              if (receipts && !disputed && phase === "result" && identifier(data.name)) {
                 toolReceipt(receipts, runs, { toolName: data.name, toolCallId: data.toolCallId, attemptId: data.attemptId,
+                  error: data.error, aborted: data.aborted, agentId: data.agentId,
                   runId: data.runId, sessionKey: data.sessionKey, sessionId: data.sessionId, isError: data.isError, result: data.result },
-                  { toolName: data.name, runId: run, sessionKey: session, sessionId }, native);
+                  { toolName: data.name, runId: run, sessionKey: session, sessionId, agentId }, native);
               }
             }
             if (stream !== "lifecycle") return;

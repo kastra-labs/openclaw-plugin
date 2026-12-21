@@ -193,7 +193,8 @@ export function createObserver(scope: Binding, version: string, allowed: readonl
     };
     let uploading = false;
     try {
-      if (!await stillBound(signal)) return false;
+      // A delayed event loop can resume an await before the abort timer fires.
+      if (!await stillBound(signal) || performance.now() >= expires) return false;
       // A redirect is terminal, not a fetch TypeError indistinguishable from a socket failure.
       const get = await fetch(endpoint, { signal, headers, redirect: "manual" });
       if (get.status !== 200) {
@@ -210,7 +211,7 @@ export function createObserver(scope: Binding, version: string, allowed: readonl
       const postHeaders: Record<string, string> = { ...headers, "Content-Type": "application/json", "X-Kastra-Observation-Revision": revision };
       let policyRevision: string | undefined;
       if (text !== undefined && user && await accepted && user.link.valid && !epoch.aborted) {
-        if (!await stillBound(signal) || epoch.aborted) return false;
+        if (!await stillBound(signal) || epoch.aborted || performance.now() >= expires) return false;
         const policy = user.link.valid && await fetch(endpoint, {
           signal: AbortSignal.any([signal, AbortSignal.timeout(500)]), redirect: "error", method: "POST", body: metadata,
           headers: { ...postHeaders, "X-Kastra-Reply-Preflight": "1" },
@@ -220,7 +221,7 @@ export function createObserver(scope: Binding, version: string, allowed: readonl
           policyRevision = String(policy.policy_revision);
         }
       }
-      if (!await stillBound(signal) || observedRevision !== revision) return false;
+      if (!await stillBound(signal) || observedRevision !== revision || performance.now() >= expires) return false;
       if (policyRevision && user?.link.valid && !epoch.aborted) {
         // Never replay an ambiguous text upload, even as a metadata POST.
         uploading = true;
@@ -288,11 +289,7 @@ export function createObserver(scope: Binding, version: string, allowed: readonl
     if (stopped.aborted || !required.every(c => allowed.includes(c))) return;
     const { body, run_id, reply_to_run_id, turn_id, message_id } = encode(scope, version, event);
     if (Buffer.byteLength(body) > 1024) return;
-    if (event.kind === "tool_receipt") {
-      if (toolReceipts.has(body)) return;
-      if (toolReceipts.size >= 256) toolReceipts.delete(toolReceipts.values().next().value!);
-      toolReceipts.add(body);
-    }
+    if (event.kind === "tool_receipt" && toolReceipts.has(body)) return;
     // The same commit may be published twice. This ID already includes the
     // transcript namespace, session key, incarnation, binding and build.
     if (event.kind === "user_message" && message_id && (!run_id || event.runlessInput)) {
@@ -315,6 +312,10 @@ export function createObserver(scope: Binding, version: string, allowed: readonl
     const job: Job = { required, metadata: body, expires: performance.now() + 15_000, outcome: "never sent" };
     const urgent = event.kind === "user_message" || ["sessions", "parents", "lifecycle"].includes(required[0]);
     if (pending >= concurrency && priority.length + ordinary.length >= (urgent ? backlog : backlog - 32)) return report(job, "backlog full");
+    if (event.kind === "tool_receipt") {
+      if (toolReceipts.size >= 256) toolReceipts.delete(toolReceipts.values().next().value!);
+      toolReceipts.add(body);
+    }
     if (key && message_id && event.kind === "user_message" && typeof reply === "object" && !anchor) {
       if (users.size >= 256) {
         const oldest = users.keys().next().value!;
