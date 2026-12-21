@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2 (local candidate, unreleased)
+
+- Add separately negotiated v2 tool receipts on OpenClaw 2026.11.6 for `darwin-arm64`. Existing 0.4.1 installations remain v1 only. The new build requires fresh enrollment and does not inherit any reply grants.
+
 ## 0.4.1
 
 - Qualify activity observation on OpenClaw 2026.11.6 for `darwin-arm64`: sessions, parent links, lifecycle, tool calls, Gateway user messages and final assistant replies. Observation stays off unless `observeActivity` is enabled and Edge has registered an observation binding for this device; the backend must qualify `0.4.1+openclaw.2026.11.6.darwin-arm64`. Other hosts and platforms are unchanged.

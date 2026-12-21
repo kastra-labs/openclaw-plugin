@@ -197,10 +197,10 @@ metadata only.
 
 ### Optional device observations (`observation_v1`)
 
-**No production build is qualified.** Setting `observeActivity` alone sends
+**Off by default.** Setting `observeActivity` alone sends
 nothing. This path is independent of `governMessages`, `semanticChecks`, the
 outcome journal and policy evaluation. It cannot allow, block or alter an action.
-For a future qualified release, all of these conditions must hold:
+All of these conditions must hold:
 
 1. The Gateway loads the plugin in full mode and starts its observation service.
    `plugins.entries.kastra.config.observeActivity` must be boolean `true`.
@@ -338,7 +338,18 @@ hook fixtures and a loopback HTTP server with test-only qualification. This
 does not qualify real Gateway producers, retries, concurrent turns, multipart
 delivery or backend retention and deduplication.
 
-Version 0.4.1 ships one qualified build: OpenClaw 2026.11.6 on
+The unreleased 0.4.2 candidate targets OpenClaw 2026.11.6 on `darwin-arm64`.
+Its label is `0.4.2+openclaw.2026.11.6.darwin-arm64`. It requires a new binding;
+preview enrollment with `kastra-edge observations enable openclaw --tool-receipts --dry-run`
+after withdrawing the old binding. The server must separately grant schema 2
+`tool_receipts`. The native call ID identifies the attempt within its run. A tool
+result alone does not establish success. Only typed terminal `exec` details
+can establish a process outcome; arguments, output and error text are not sent.
+This candidate sends message metadata only. The tested Gateway omitted both
+the final-answer phase and text signature. Keep 0.4.1 installed if you rely on
+its separately authorized final reply path.
+
+Version 0.4.1 ships one qualified v1-only build: OpenClaw 2026.11.6 on
 `darwin-arm64`, with sessions, parents, lifecycle, tools and messages,
 Gateway user input and final replies. It reports as
 `0.4.1+openclaw.2026.11.6.darwin-arm64`. The connected backend must also
@@ -554,7 +565,7 @@ UI, or provider-side execution.
 
 ## Version & Release
 
-**v0.4.1** is the source version. See [CHANGELOG.md](./CHANGELOG.md) for migration
+**v0.4.2** is the local candidate. See [CHANGELOG.md](./CHANGELOG.md) for migration
 notes and [npm](https://www.npmjs.com/package/@kastra_labs/openclaw) for the
 published version. Source changes do not update existing installations.
 The Verified release artifact workflow builds, tests, inspects the packed

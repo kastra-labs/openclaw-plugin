@@ -1,5 +1,6 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders } from "node:http";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { emitAgentEvent, onAgentEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
@@ -188,16 +189,80 @@ it("joins a stamped child across stream and after-tool callbacks without attribu
   expect(requests).toHaveLength(6);
 });
 
+it("pairs out-of-order parallel stream errors and hook retries by exact attempt and incarnation", async () => {
+  const { hooks } = await start(receiptBuild);
+  const retry = { ...exec, attemptId: "retry" };
+  const parallel = { ...exec, toolCallId: "parallel" };
+  const result = { details: { status: "completed", exitCode: 0 } };
+  const calls = [exec, parallel, retry];
+  for (const [i, ctx] of calls.entries()) {
+    hooks.agent({ ...tool, sessionId: undefined, seq: i + 1, data: { ...ctx, phase: "start" } });
+    await waitFor(i + 1);
+  }
+  const starts = posts().map(p => JSON.parse(p.raw));
+  hooks.after_tool_call({ ...retry, result }, retry);
+  for (const [i, ctx] of [...calls].reverse().entries()) {
+    hooks.agent({ ...tool, sessionId: undefined, seq: i + 4, data: { ...ctx, name: "exec", phase: "result",
+      error: ctx === exec ? "private-error" : undefined, result } });
+  }
+  hooks.after_tool_call({ ...exec, error: "private-error" }, exec);
+  await waitFor(9);
+  expect(requests).toHaveLength(18);
+  expect(JSON.stringify(requests)).not.toContain("private-");
+  expect(requests.every(r => r.headers["x-kastra-adapter-version"] === `${version}+openclaw.${host}.${platform}`)).toBe(true);
+  const rows = posts().map(p => JSON.parse(p.raw));
+  expect(new Set(starts.map(r => r.attempt_id)).size).toBe(3);
+  for (const [i, start] of starts.entries()) {
+    const same = rows.filter(r => r.attempt_id === start.attempt_id);
+    expect(same.map(r => r.kind).sort()).toEqual(["tool_call", "tool_receipt", "tool_result"]);
+    expect(same.find(r => r.kind === "tool_receipt")).toMatchObject(i === 0 ?
+      { stage: "tool", outcome: "failed" } : { stage: "process", outcome: "succeeded" });
+  }
+});
+
+it("rejects conflicting process signals and disputed stream identities without dropping v1 metadata", async () => {
+  const { hooks } = await start(receiptBuild);
+  for (const [i, details] of [
+    { timedOut: true, exitCode: 0 }, { timedOut: true, noOutputTimedOut: "false" },
+    { timedOut: true, exitReason: "overall-timeout", failureKind: "signal" },
+    { noOutputTimedOut: true, exitReason: "overall-timeout" }, { exitReason: "signal", exitSignal: 0 },
+    { exitReason: "manual-cancel", failureKind: "runtime-error" }, { exitCode: 1, failureKind: "overall-timeout" },
+  ].entries()) hooks.after_tool_call({ toolName: "exec", result: { details: { status: "failed", ...details } } }, { ...exec, attemptId: `bad-${i}` });
+  const disputed = [{ aborted: true }, { agentId: "wrong" }, { sessionId: "wrong" }, { sessionId: null }];
+  for (const [i, data] of disputed.entries()) hooks.agent({ ...tool, agentId: agent.agentId, seq: i + 1,
+    data: { ...tool.data, phase: "result", name: "exec", attemptId: `stream-${i}`, isError: true, ...data } });
+  for (const [i, details] of [
+    { exitReason: "manual-cancel", failureKind: "aborted" },
+    { exitReason: "no-output-timeout", timedOut: true, noOutputTimedOut: true, exitSignal: "SIGTERM" },
+    { exitReason: "exit", exitCode: 127, failureKind: "shell-command-not-found" },
+  ].entries()) hooks.after_tool_call({ toolName: "exec", result: { details: { status: "failed", ...details } } }, { ...exec, attemptId: `ok-${i}` });
+  await waitFor(7);
+  expect(requests).toHaveLength(14);
+  const rows = posts().map(p => JSON.parse(p.raw));
+  expect(rows.filter(r => r.kind === "tool_result")).toHaveLength(4);
+  expect(rows.filter(r => r.kind === "tool_receipt").map(r => r.outcome).sort()).toEqual(["failed", "interrupted", "timed_out"]);
+});
+
+it("does not post a receipt if its 15-second lifetime elapsed during discovery", async () => {
+  const { hooks, api } = await start(receiptBuild);
+  vi.spyOn(performance, "now").mockImplementation(() => requests.length ? 15_000 : 0);
+  hooks.after_tool_call({ ...exec, error: "private-error" }, exec);
+  await vi.waitFor(() => expect(api.logger.warn).toHaveBeenCalledWith("[kastra] Observation never sent: expired."));
+  expect(requests.map(r => r.method)).toEqual(["GET"]);
+});
+
 it("joins native exec retries by qualified call ID even when nonzero exits report completed", async () => {
   const { hooks } = await start({ ...receiptBuild, callIdIsAttempt: true });
   for (const [i, exitCode] of [0, 1, 1].entries()) {
     const toolCallId = `private-call-${i}`;
     const ctx = { ...agent, toolName: "exec", toolCallId };
     hooks.agent({ ...tool, ...agent, seq: i + 1, data: { name: "exec", phase: "result", toolCallId, isError: false } });
+    await waitFor(2 * i + 1);
     const event = { ...ctx, result: { details: { status: "completed", exitCode } } };
     hooks.after_tool_call(event, ctx);
     hooks.after_tool_call(event, ctx);
     hooks.after_tool_call({ ...event, attemptId: null, error: "unexpected" }, ctx);
+    await waitFor(2 * i + 2);
   }
   await waitFor(6);
   const rows = posts().map(p => JSON.parse(p.raw));
@@ -1206,7 +1271,8 @@ it("deduplicates stable identities and separates bindings, builds and concurrent
   }
 });
 
-it("qualifies production only for its exact plugin, host and platform", async () => {
+it("negotiates native receipts only on the exact candidate, never on the released v1 build", async () => {
+  const manifest = createRequire(import.meta.url)("../package.json");
   const real = { platform: process.platform, arch: process.arch };
   const set = (platform: string, arch: string) => {
     Object.defineProperty(process, "platform", { value: platform });
@@ -1214,15 +1280,41 @@ it("qualifies production only for its exact plugin, host and platform", async ()
   };
   try {
     set("darwin", "arm64");
-    expect((await start({ production: true, runtime: "2026.11.6" })).service).toBeDefined();
+    const candidate = await start({ production: true, runtime: "2026.11.6" });
+    const ctx = { ...exec, attemptId: undefined };
+    candidate.hooks.after_tool_call({ ...ctx, result: { details: { status: "completed", exitCode: 1 } } }, ctx);
+    await waitFor(1);
+    expect(JSON.parse(posts()[0].raw)).toMatchObject({ schema_version: 2, stage: "process", outcome: "failed" });
+    expect(posts()[0].headers["x-kastra-adapter-version"]).toBe("0.4.2+openclaw.2026.11.6.darwin-arm64");
+    candidate.hooks.model_call_started(model, agent);
+    candidate.hooks.transcript(committed);
+    await waitFor(2);
+    candidate.hooks.transcript(signed);
+    await waitFor(3);
+    expect(JSON.parse(posts()[2].raw).kind).toBe("assistant_message");
+    expect(posts().some(p => p.headers["x-kastra-reply-preflight"] || p.headers["x-kastra-reply-revision"])).toBe(false);
+    await candidate.service.stop();
+    requests.length = 0;
+    expect((await start({ production: true, runtime: "2026.11.7" })).service).toBeUndefined();
+    expect((await start({ production: true, runtime: "2026.11.6", plugin: "0.4.1" })).service).toBeUndefined();
+    manifest.version = "0.4.1";
+    const legacy = await start({ production: true, runtime: "2026.11.6", plugin: "0.4.1" });
+    expect(legacy.service).toBeDefined();
+    legacy.hooks.after_tool_call({ ...exec, error: "private-error" }, exec);
+    legacy.hooks.agent({ ...tool, seq: 1, data: { ...tool.data, attemptId: "ignored" } });
+    await waitFor(1);
+    expect(requests).toHaveLength(2);
+    expect(JSON.parse(posts()[0].raw)).not.toHaveProperty("attempt_id");
+    expect(posts()[0].headers["x-kastra-adapter-version"]).toBe("0.4.1+openclaw.2026.11.6.darwin-arm64");
     for (const opts of [{ runtime: "2026.11.7" }, { runtime: "2026.11.6", plugin: "0.4.0" }]) {
-      expect((await start({ production: true, ...opts })).service).toBeUndefined();
+      expect((await start({ production: true, plugin: "0.4.1", ...opts })).service).toBeUndefined();
     }
     for (const [os, arch] of [["darwin", "x64"], ["linux", "arm64"], ["win32", "arm64"]]) {
       set(os, arch);
-      expect((await start({ production: true, runtime: "2026.11.6" })).service).toBeUndefined();
+      expect((await start({ production: true, runtime: "2026.11.6", plugin: "0.4.1" })).service).toBeUndefined();
     }
   } finally {
+    manifest.version = version;
     set(real.platform, real.arch);
   }
 });
