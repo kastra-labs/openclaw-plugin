@@ -17,6 +17,9 @@ Version 0.4.0 blocks expired Holds even if a legacy checkpoint reports ALLOW.
 
 ## Install
 
+Stay on 0.4.1 if you observe final replies. The 0.4.2 candidate cannot verify
+final answers on the tested Gateway and does not collect their text.
+
 ```bash
 openclaw plugins install npm:@kastra_labs/openclaw
 ```
@@ -586,8 +589,11 @@ published version. Source changes do not update existing installations.
 The Verified release artifact workflow tests the upload tarball itself on
 OpenClaw 2026.11.6, inspects its manifest, and requires its version to match
 the triggering `v<version>` tag.
-Manual branch runs still require packed and source manifests to match. Publishing
-the uploaded, verified tarball is a separate maintainer action.
+Manual branch runs still require packed and source manifests to match.
+The candidate is marked `private` to block npm publication. Keep that guard
+until native enrollment and provider messaging pass and final-reply observation
+is restored or its removal is explicitly approved. After removing the guard,
+rebuild and requalify the exact tarball before publishing it.
 
 `.npmrc` disables lifecycle scripts, including `prepack` and `prepublishOnly`.
 Always explicitly build and test before packing; do not depend on those hooks.
