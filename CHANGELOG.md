@@ -3,6 +3,7 @@
 ## 0.4.2 (local candidate, unreleased)
 
 - Add separately negotiated v2 tool receipts on OpenClaw 2026.11.6 for `darwin-arm64`. Existing 0.4.1 installations remain v1 only. The new build requires fresh enrollment and does not inherit any reply grants.
+- **Final assistant text observation is unavailable in 0.4.2.** Stay on 0.4.1 if required. For upgrades and rollbacks, revoke the previous binding and enroll the installed build again; see [Activity evidence](./README.md#activity-evidence).
 
 ## 0.4.1
 

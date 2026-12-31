@@ -339,15 +339,28 @@ does not qualify real Gateway producers, retries, concurrent turns, multipart
 delivery or backend retention and deduplication.
 
 The unreleased 0.4.2 candidate targets OpenClaw 2026.11.6 on `darwin-arm64`.
-Its label is `0.4.2+openclaw.2026.11.6.darwin-arm64`. It requires a new binding;
-preview enrollment with `kastra-edge observations enable openclaw --tool-receipts --dry-run`
-after withdrawing the old binding. The server must separately grant schema 2
+Its label is `0.4.2+openclaw.2026.11.6.darwin-arm64`. **Upgrading removes final
+reply observation**, even for previously authorized replies. The tested Gateway
+omitted both the final-answer phase and text signature. Stay on 0.4.1 if you
+need that path. `governMessages` is a separate policy gate, not a replacement.
+
+To migrate an enrolled installation once compatible Edge and backend versions
+are available:
+
+1. Turn off `observeActivity` and restart the Gateway. Revoke the old binding
+   with `kastra-edge observations disable openclaw`. Stop if revocation fails.
+2. Install the new plugin. Preview `kastra-edge observations enable openclaw --dry-run`
+   and check the exact build and environment. Add `--tool-receipts` only if
+   you also want outcome metadata. Repeat the chosen command without `--dry-run`
+   to review and confirm fresh enrollment.
+3. Re-enable `observeActivity` and restart the Gateway. A rollback also requires
+   revocation and fresh enrollment for the restored build, without `--tool-receipts`.
+   Never restore an old binding from a backup.
+
+The server must separately grant schema 2
 `tool_receipts`. The native call ID identifies the attempt within its run. A tool
 result alone does not establish success. Only typed terminal `exec` details
 can establish a process outcome; arguments, output and error text are not sent.
-This candidate sends message metadata only. The tested Gateway omitted both
-the final-answer phase and text signature. Keep 0.4.1 installed if you rely on
-its separately authorized final reply path.
 
 Version 0.4.1 ships one qualified v1-only build: OpenClaw 2026.11.6 on
 `darwin-arm64`, with sessions, parents, lifecycle, tools and messages,
@@ -529,6 +542,8 @@ the tarball into a fresh temporary directory, and exercises:
 
 - The packed setup skill and native MCP profile registration on supported hosts, without signing in.
 - The actual OpenClaw loader, tool wrapper, and outbound-message hook runner.
+- On 2026.11.6, native outbound text delivery to a file-only test channel,
+  without a provider account or the durable delivery queue.
 - A local fake Kastra HTTP API with synthetic backend-compatible lowercase HOLD
   values, empty optional IDs, HTTP failures, and contradictory responses.
 - Two fresh loopback gateway starts and `/tools/invoke`, using an inert sentinel
@@ -568,8 +583,9 @@ UI, or provider-side execution.
 **v0.4.2** is the local candidate. See [CHANGELOG.md](./CHANGELOG.md) for migration
 notes and [npm](https://www.npmjs.com/package/@kastra_labs/openclaw) for the
 published version. Source changes do not update existing installations.
-The Verified release artifact workflow builds, tests, inspects the packed
-manifest, and requires its version to match the triggering `v<version>` tag.
+The Verified release artifact workflow tests the upload tarball itself on
+OpenClaw 2026.11.6, inspects its manifest, and requires its version to match
+the triggering `v<version>` tag.
 Manual branch runs still require packed and source manifests to match. Publishing
 the uploaded, verified tarball is a separate maintainer action.
 

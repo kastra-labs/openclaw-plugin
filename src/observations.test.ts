@@ -1280,8 +1280,28 @@ it("negotiates native receipts only on the exact candidate, never on the release
   };
   try {
     set("darwin", "arm64");
-    const candidate = await start({ production: true, runtime: "2026.11.6" });
     const ctx = { ...exec, attemptId: undefined };
+    // Edge stores only an opaque binding. A backend that bound it to 0.4.1
+    // refuses both schema discoveries for 0.4.2. Never retry as the old build.
+    const stale = await start({ production: true, runtime: "2026.11.6" });
+    const freshGrant = receiptGrant;
+    get = receiptGrant = { status: 403 };
+    stale.hooks.session_start(target, target);
+    stale.hooks.after_tool_call({ ...ctx, error: "private-error" }, ctx);
+    await vi.waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests.map(r => r.headers["x-kastra-observation-schema"] ?? "1").sort()).toEqual(["1", "2"]);
+    for (const request of requests) {
+      expect(request.method).toBe("GET");
+      expect(request.headers["x-kastra-observation-binding"]).toBe(binding);
+      expect(request.headers["x-kastra-adapter-version"]).toBe("0.4.2+openclaw.2026.11.6.darwin-arm64");
+    }
+    await stale.service.stop();
+    requests.length = 0;
+    get = {};
+    receiptGrant = freshGrant;
+    const freshBinding = "accccbff-d939-48ab-a338-397988d21aa4";
+    config(`openclaw_observation_binding = "${freshBinding}"`);
+    const candidate = await start({ production: true, runtime: "2026.11.6" });
     candidate.hooks.after_tool_call({ ...ctx, result: { details: { status: "completed", exitCode: 1 } } }, ctx);
     await waitFor(1);
     expect(JSON.parse(posts()[0].raw)).toMatchObject({ schema_version: 2, stage: "process", outcome: "failed" });
@@ -1292,9 +1312,12 @@ it("negotiates native receipts only on the exact candidate, never on the release
     candidate.hooks.transcript(signed);
     await waitFor(3);
     expect(JSON.parse(posts()[2].raw).kind).toBe("assistant_message");
+    expect(requests.every(r => r.headers["x-kastra-observation-binding"] === freshBinding)).toBe(true);
+    expect(posts().some(p => p.raw.includes(signed.message.content[0].text))).toBe(false);
     expect(posts().some(p => p.headers["x-kastra-reply-preflight"] || p.headers["x-kastra-reply-revision"])).toBe(false);
     await candidate.service.stop();
     requests.length = 0;
+    config();
     expect((await start({ production: true, runtime: "2026.11.7" })).service).toBeUndefined();
     expect((await start({ production: true, runtime: "2026.11.6", plugin: "0.4.1" })).service).toBeUndefined();
     manifest.version = "0.4.1";
