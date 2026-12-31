@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const [host, pluginRoot, isolated] = process.argv.slice(2);
 const version = JSON.parse(readFileSync(join(host, "package.json"))).version;
@@ -188,6 +188,42 @@ try {
   const result = await getGlobalHookRunner().runMessageSending({ to: "recipient", content: "delayed denial" }, { channelId: "slack" });
   assert.equal(result?.cancel, true, "default host timeout released pending message");
   assert.equal(outcomes().at(-1).disposition, "hold_denied");
+  if (version === "2026.11.6") {
+    const deliver = await hostFunction("deliver-", "runOutboundDelivery");
+    const channel = "kastra-test-sentinel";
+    config.plugins.allow.push(channel);
+    config.plugins.load.paths.push(fileURLToPath(new URL("./fixtures/sentinel", import.meta.url)));
+    config.plugins.entries[channel] = { enabled: true, config: { localTransport: true } };
+    config.plugins.entries.kastra.config.holdMaxWaitMs = 500;
+    config.plugins.entries.kastra.config.failMode = "closed";
+    await loadPlugins({ config, workspaceDir: isolated, onlyPluginIds: config.plugins.allow, cache: false });
+    const log = join(process.env.OPENCLAW_STATE_DIR, "messages.jsonl");
+    writeFileSync(log, "");
+    const expected = [];
+    for (const spec of [
+      { name: "allow", allow: true, disposition: "policy_allow" },
+      { name: "deny", decision: "DENY", disposition: "policy_deny" },
+      { name: "approved", hold: true, status: "approved", effectiveDecision: "ALLOW", allow: true, disposition: "hold_approved" },
+      { name: "expired", hold: true, status: "expired", onTimeout: "ALLOW", effectiveDecision: "ALLOW", disposition: "hold_expired" },
+      { name: "unavailable", apiError: 503, disposition: "evaluate_error" },
+    ]) {
+      scenario = spec;
+      requests = []; errors = [];
+      const to = "local-recipient", text = spec.name;
+      await deliver({ cfg: config, channel, to, accountId: "default", payloads: [{ text }], skipQueue: true });
+      assert.deepEqual(errors, []);
+      const evaluations = requests.filter(r => r.url.endsWith("/evaluate"));
+      assert.equal(evaluations.length, 1);
+      const input = JSON.parse(evaluations[0].body.attributes["x-kastra-attr-tool-input"]);
+      assert.equal(input.content, text);
+      assert.equal(input.to, to);
+      assert.equal(input.channel, channel);
+      assert.equal(outcomes().at(-1).disposition, spec.disposition);
+      if (spec.allow) expected.push({ to, text });
+      assert.deepEqual(readFileSync(log, "utf8").split("\n").filter(Boolean).map(JSON.parse), expected);
+      console.log(`PASS native local delivery: ${text}`);
+    }
+  }
   console.log(`PASS OpenClaw ${version}: ${cases.length * 2 + 1} real-host cases`);
 } finally {
   api.closeAllConnections();

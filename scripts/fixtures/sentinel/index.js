@@ -6,6 +6,22 @@ export default definePluginEntry({
   name: "Kastra Test Sentinel",
   description: "Execution receipt for isolated tests",
   register(api) {
+    if (api.pluginConfig?.localTransport) {
+      api.registerChannel({ plugin: {
+        id: "kastra-test-sentinel",
+        meta: { id: "kastra-test-sentinel", label: "Local test transport" },
+        capabilities: { chatTypes: ["direct"] },
+        config: { listAccountIds: () => ["default"], resolveAccount: () => ({ accountId: "default" }) },
+        outbound: {
+          deliveryMode: "direct",
+          async sendText({ to, text }) {
+            appendFileSync(join(api.runtime.state.resolveStateDir(), "messages.jsonl"), JSON.stringify({ to, text }) + "\n");
+            return { channel: "kastra-test-sentinel", messageId: "local-only" };
+          },
+        },
+      } });
+      return;
+    }
     if (api.pluginConfig?.conflictingHook) {
       const mode = api.pluginConfig.conflictingHook;
       api.on("before_tool_call", () => {
