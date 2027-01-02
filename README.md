@@ -584,17 +584,16 @@ UI, or provider-side execution.
 
 ## Version & Release
 
-**v0.4.3** is the local candidate. See [CHANGELOG.md](./CHANGELOG.md) for migration
+**v0.4.3** requires Edge 0.14.7 or later for new observation enrollment. See [CHANGELOG.md](./CHANGELOG.md) for migration
 notes and [npm](https://www.npmjs.com/package/@kastra_labs/openclaw) for the
 published version. Source changes do not update existing installations.
 The Verified release artifact workflow tests the upload tarball itself on
 OpenClaw 2026.11.6, inspects its manifest, and requires its version to match
 the triggering `v<version>` tag.
 Manual branch runs still require packed and source manifests to match.
-The candidate is marked `private` to block npm publication. Keep that guard
-until native enrollment and provider messaging pass and final-reply observation
-is restored or its removal is explicitly approved. After removing the guard,
-rebuild and requalify the exact tarball before publishing it.
+Before publishing, verify native enrollment, provider messaging and final-reply
+observation with the exact upload tarball. Deploy the matching backend and
+release Edge first. Do not repack after verification.
 
 `.npmrc` disables lifecycle scripts, including `prepack` and `prepublishOnly`.
 Always explicitly build and test before packing; do not depend on those hooks.

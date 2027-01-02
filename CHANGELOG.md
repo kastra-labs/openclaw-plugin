@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.3 (unreleased)
+## 0.4.3
 
 - Support separately authorized final replies alongside optional tool receipts on OpenClaw 2026.11.6 for Apple silicon. Upgrade Edge and the backend first. Revoke the old binding and review the new disclosure before enrolling. A new workspace grant is required.
 
