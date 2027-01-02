@@ -67,6 +67,9 @@ try {
     mkdirSync(runEnv.OPENCLAW_STATE_DIR);
     process.stdout.write(run([process.execPath, join(root, "scripts", script), host, plugin, state, ...(mode ? [mode] : [])], root, runEnv));
   }
+  if (JSON.parse(readFileSync(join(host, "package.json"))).version === "2026.11.6") {
+    process.stdout.write(run([process.execPath, join(root, "scripts/test-reply-events.mjs"), host, plugin], root, env));
+  }
   console.log(`Packed plugin ${packed.version}: installation, host, and gateway checks passed`);
 } finally {
   rmSync(temporary, { recursive: true, force: true });
