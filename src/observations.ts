@@ -14,9 +14,9 @@ type Qualification = {
 const qualifiedBuilds: readonly Qualification[] = [
   { plugin: "0.4.1", host: "2026.11.6", platform: "darwin-arm64",
     capabilities: ["sessions", "parents", "lifecycle", "tools", "messages"], userSource: "gateway", finalReplies: true },
-  // The live Gateway did not mark final answers. Keep message metadata only.
-  { plugin: "0.4.2", host: "2026.11.6", platform: "darwin-arm64",
-    capabilities: ["sessions", "parents", "lifecycle", "tools", "messages", "tool_receipts"], userSource: "gateway", callIdIsAttempt: true },
+  // Never reuse 0.4.2's metadata-only enrollment for reply text.
+  { plugin: "0.4.3", host: "2026.11.6", platform: "darwin-arm64",
+    capabilities: ["sessions", "parents", "lifecycle", "tools", "messages", "tool_receipts"], userSource: "gateway", callIdIsAttempt: true, finalReplies: true },
 ];
 
 function identifier(value: unknown): value is string {

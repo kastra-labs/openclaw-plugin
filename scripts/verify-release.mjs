@@ -13,6 +13,7 @@ export function verifyReleaseArtifact(directory, expected, ref = "") {
   assert.ok(typeof packed.version === "string" && packed.version.length > 0, "Packed manifest requires a version");
   assert.equal(packed.name, expected.name, "Packed manifest name differs from source");
   assert.equal(packed.version, expected.version, "Packed manifest version differs from source");
+  assert.equal(packed.private, expected.private, "Packed manifest private flag differs from source");
   if (ref.startsWith("refs/tags/")) assert.equal(ref, `refs/tags/v${packed.version}`, "Release tag differs from packed version");
   return packed;
 }

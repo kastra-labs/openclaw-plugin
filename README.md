@@ -17,8 +17,8 @@ Version 0.4.0 blocks expired Holds even if a legacy checkpoint reports ALLOW.
 
 ## Install
 
-Stay on 0.4.1 if you observe final replies. The 0.4.2 candidate cannot verify
-final answers on the tested Gateway and does not collect their text.
+If you use Activity, check the [enrollment requirements](#activity-evidence)
+before upgrading. Earlier bindings do not transfer to a new build.
 
 ```bash
 openclaw plugins install npm:@kastra_labs/openclaw
@@ -113,7 +113,7 @@ Uninstalling the hook alone does not remove an OpenClaw-managed MCP entry.
 | `jurisdiction` | `us-east` (or TOML `default_jurisdiction`) | policy jurisdiction |
 | `failMode` | `open` | `closed` blocks tools and enabled message governance when unconfigured or evaluation is unavailable |
 | `governMessages` | `false` | also evaluate outbound chat replies (latency cost) |
-| `observeActivity` | `false` | opt in to activity metadata and, only with separate build qualification and per-reply authorization, final assistant text; **none qualified in this release** |
+| `observeActivity` | `false` | opt in to activity metadata and, only with separate build qualification and per-reply authorization, final assistant text |
 | `semanticChecks` | `false` | opt in to registered semantic tool argument checks; requires the host/configuration contract below |
 | `holdMaxWaitMs` | `540000` | max in-hook wait for approval (clamped ≤ 540 s) |
 
@@ -341,11 +341,12 @@ hook fixtures and a loopback HTTP server with test-only qualification. This
 does not qualify real Gateway producers, retries, concurrent turns, multipart
 delivery or backend retention and deduplication.
 
-The unreleased 0.4.2 candidate targets OpenClaw 2026.11.6 on `darwin-arm64`.
-Its label is `0.4.2+openclaw.2026.11.6.darwin-arm64`. **Upgrading removes final
-reply observation**, even for previously authorized replies. The tested Gateway
-omitted both the final-answer phase and text signature. Stay on 0.4.1 if you
-need that path. `governMessages` is a separate policy gate, not a replacement.
+The 0.4.3 candidate targets OpenClaw 2026.11.6 on `darwin-arm64`.
+Its label is `0.4.3+openclaw.2026.11.6.darwin-arm64`. Edge must disclose
+final assistant text before enrollment. Edge 0.14.6 cannot enroll this build.
+The workspace owner must separately allow this exact build. A provider or
+Gateway that omits the final-answer marker yields metadata only. The private
+0.4.2 build remains metadata-only. `governMessages` is a separate policy gate.
 
 To migrate an enrolled installation once compatible Edge and backend versions
 are available:
@@ -583,7 +584,7 @@ UI, or provider-side execution.
 
 ## Version & Release
 
-**v0.4.2** is the local candidate. See [CHANGELOG.md](./CHANGELOG.md) for migration
+**v0.4.3** is the local candidate. See [CHANGELOG.md](./CHANGELOG.md) for migration
 notes and [npm](https://www.npmjs.com/package/@kastra_labs/openclaw) for the
 published version. Source changes do not update existing installations.
 The Verified release artifact workflow tests the upload tarball itself on

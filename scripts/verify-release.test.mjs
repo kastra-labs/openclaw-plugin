@@ -30,6 +30,9 @@ test("rejects a packed version differing from source even on manual runs", () =>
 test("rejects the wrong package identity", () => fixture({ ...expected, name: "fixture-other" }, dir => {
   assert.throws(() => verifyReleaseArtifact(dir, expected, "refs/tags/v0.2.0"), /manifest/i);
 }));
+test("rejects a tarball missing the source publication guard", () => fixture(expected, dir => {
+  assert.throws(() => verifyReleaseArtifact(dir, { ...expected, private: true }), /private/i);
+}));
 test("permits manual branch runs with matching manifests", () => fixture(expected, dir => {
   assert.equal(verifyReleaseArtifact(dir, expected, "refs/heads/main").version, "0.2.0");
 }));

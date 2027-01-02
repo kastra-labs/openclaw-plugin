@@ -22,7 +22,10 @@ function start(mode, writer = "") {
 }
 try {
   const writers = [0, 1, 2].map(id => start("write", String(id)));
-  for (const writer of writers) assert.equal((await writer.ended).code, 0);
+  for (const writer of writers) {
+    const { code, signal, stderr } = await writer.ended;
+    assert.equal(code, 0, `Journal writer failed (${signal ?? code}): ${stderr}`);
+  }
   const records = readdirSync(isolated).filter(file => /^outcomes\.jsonl(?:\.\d+)?$/.test(file))
     .flatMap(file => readFileSync(join(isolated, file), "utf8").trim().split("\n").map(JSON.parse));
   assert.equal(records.length, 36);
